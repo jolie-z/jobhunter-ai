@@ -27,5 +27,6 @@
   "VOLC_ASR_TOKEN": "",
   "VOLC_ASR_RESOURCE_ID": "",
   "AMAP_API_KEY": "",
-  "AMAP_BASE_URL": ""
+  "AMAP_BASE_URL": "",
+  "API_ACCESS_TOKEN": ""
 }

@@ -31,6 +31,7 @@ from app.services.feishu_service import (
     update_feishu_record,
 )
 from app.services.search_service import research_company_serper
+from app.tasks.state import is_batch_stop_requested
 from common import config as _ccfg
 
 logger = logging.getLogger("app.tasks.wave_pipeline")
@@ -147,6 +148,10 @@ async def run_wave_evaluation_pipeline(
         jid, rid = item["job_id"], item["record_id"]
         company, job_title = item["company_name"], item["job_name"]
         async with wave1_sem:
+            # 外审 R4-P1：停止检查必须复检于信号量获取之后——gather 首个 tick 内排队
+            # 协程已越过 wrapper 外层判断挂在此处，波次运行中途的 /stop 只有这里能拦
+            if is_batch_stop_requested(task_id):
+                return {"success": False, "item": item, "stopped": True}
             logger.info("🚀 [Wave 1] 正在并发初评: %s - %s (%s)", company, job_title, jid)
             await send_sse_msg(queue, "progress", "🧠 [1/4] 正在进行 8维度初评...", job_id=jid, record_id=rid, sub_stage=1, total_stages=4, stage_title="8维度初评中")
             intel = await research_company_serper(company)
@@ -194,6 +199,10 @@ async def run_wave_evaluation_pipeline(
             return {"success": True, "item": item, "eval_result": res, "ai_score": ai_score, "grade": grade, "company_intel": intel}
 
     async def _safe_eval_wrapper(item: dict) -> dict:
+        # 外审 R2-P1（A4）：/stop 此前对 wave 链形同虚设——单岗执行前检查停止标志，
+        # 岗位边界优雅退出（同 executor 串行分支语义）
+        if is_batch_stop_requested(task_id):
+            return {"success": False, "item": item, "stopped": True}
         try:
             return await _eval_wave1_job(item)
         except Exception as e:
@@ -223,6 +232,9 @@ async def run_wave_evaluation_pipeline(
     high_tier_jobs: list[dict] = []
     low_tier_jobs: list[dict] = []
     for r in wave1_raw:
+        if r.get("stopped"):
+            skipped_count += 1
+            continue
         if not r.get("success"):
             failed_count += 1
             continue
@@ -266,6 +278,13 @@ async def run_wave_evaluation_pipeline(
         logger.info("ℹ️ [WavePipeline] 本批次无达到门槛的优质岗位，波次流水线圆满结束")
         return success_count, failed_count, skipped_count
 
+    # 外审 R2-P1（A4）：波次边界检查——收到停止指令时不再进入下一波，
+    # 未处理岗位计 skipped（已完成部分照常统计）
+    if is_batch_stop_requested(task_id):
+        skipped_count += len(high_tier_jobs)
+        await send_sse_msg(queue, "warning", f"⏹️ 批量任务已停止：{len(high_tier_jobs)} 个优质岗位未进入深度画像")
+        return success_count, failed_count, skipped_count
+
     # 🌊 Wave 2: 优质岗并发深度画像波次
     num_high = len(high_tier_jobs)
     w2_state = {"done": 0}
@@ -285,6 +304,10 @@ async def run_wave_evaluation_pipeline(
         jid, rid, company, job_title = it["job_id"], it["record_id"], it["company_name"], it["job_name"]
         eval_res = high_item["eval_result"]
         async with wave2_sem:
+            # 外审 R4-P1：同 wave1——sem 内复检，中途 /stop 不再放行排队岗位
+            if is_batch_stop_requested(task_id):
+                w2_stopped["n"] += 1
+                return None
             logger.info("🧠 [Wave 2] 正在深度画像: %s - %s (%s)", company, job_title, jid)
             await send_sse_msg(queue, "progress", "🔥 [3/4] 触发高分轨！正在进行深度画像与能力审计...", job_id=jid, record_id=rid, sub_stage=3, total_stages=4, stage_title="深度画像中")
             full_jd = f"【岗位基本信息】\n薪资范围: {it['salary']} | 工作城市: {it['city']} | 经验要求: {it['experience']} | 学历要求: {it['education']}\n\n【岗位详情】\n{it['jd_text']}"
@@ -336,7 +359,12 @@ async def run_wave_evaluation_pipeline(
             )
             return {**high_item, "deep_result": deep_res, "full_jd_info": full_jd}
 
+    w2_stopped = {"n": 0}
+
     async def _safe_deep_eval_wrapper(high_item: dict) -> dict | None:
+        if is_batch_stop_requested(task_id):
+            w2_stopped["n"] += 1
+            return None
         try:
             return await _deep_eval_job(high_item)
         except Exception as e:
@@ -361,7 +389,8 @@ async def run_wave_evaluation_pipeline(
             logger.info("🔥 [Wave 2] 点火完成！Prompt: %s (缓存: %s)，启动并发画像！", warm_res.get("prompt"), warm_res.get("cached"))
         wave2_raw = await asyncio.gather(*[_safe_deep_eval_wrapper(it) for it in high_tier_jobs])
     wave2_success = [it for it in wave2_raw if it is not None]
-    failed_count += len(high_tier_jobs) - len(wave2_success)
+    failed_count += len(high_tier_jobs) - len(wave2_success) - w2_stopped["n"]
+    skipped_count += w2_stopped["n"]
     await send_sse_msg(
         queue, "wave_status",
         f"Wave 2 深度画像完结 ({len(wave2_success)}/{num_high}) ✓" if not wave2_success else f"Wave 2 深度画像完结 ({len(wave2_success)}/{num_high}) ✓ ➔ 准备进入 Wave 3",
@@ -372,6 +401,12 @@ async def run_wave_evaluation_pipeline(
     )
     if not wave2_success:
         logger.warning("⚠️ [WavePipeline] 所有优质岗在深度画像阶段均异常中断")
+        return success_count, failed_count, skipped_count
+
+    # 外审 R2-P1（A4）：波次边界检查——收到停止指令时不再进入改写波
+    if is_batch_stop_requested(task_id):
+        skipped_count += len(wave2_success)
+        await send_sse_msg(queue, "warning", f"⏹️ 批量任务已停止：{len(wave2_success)} 个优质岗位未进入定制改写")
         return success_count, failed_count, skipped_count
 
     # 🌊 Wave 3: 优质岗并发定制改写与高情商破冰波次
@@ -393,6 +428,11 @@ async def run_wave_evaluation_pipeline(
         jid, rid, company, job_title = it["job_id"], it["record_id"], it["company_name"], it["job_name"]
         deep_res, full_jd = item_ctx["deep_result"], item_ctx["full_jd_info"]
         async with wave3_sem:
+            # 外审 R4-P1：同上——Wave 3 已无后续波次边界，sem 内复检是中途 /stop
+            # 对剩余改写岗位的唯一拦截点
+            if is_batch_stop_requested(task_id):
+                w3_stopped["n"] += 1
+                return False
             logger.info("✍️ [Wave 3] 正在生成简历与破冰语: %s - %s (%s)", company, job_title, jid)
             await send_sse_msg(queue, "progress", "💬 [4/4] 正在并发重塑定制简历与高情商打招呼语...", job_id=jid, record_id=rid, sub_stage=4, total_stages=4, stage_title="定制改写中")
             start_t = time.time()
@@ -488,7 +528,12 @@ async def run_wave_evaluation_pipeline(
             )
             return True
 
+    w3_stopped = {"n": 0}
+
     async def _safe_wave3_wrapper(item_ctx: dict) -> bool:
+        if is_batch_stop_requested(task_id):
+            w3_stopped["n"] += 1
+            return False
         try:
             return await _rewrite_and_greeting_job(item_ctx)
         except Exception as e:
@@ -514,7 +559,8 @@ async def run_wave_evaluation_pipeline(
         wave3_results = await asyncio.gather(*[_safe_wave3_wrapper(it) for it in wave2_success])
     wave3_success_count = sum(1 for ok in wave3_results if ok)
     success_count += wave3_success_count
-    failed_count += len(wave2_success) - wave3_success_count
+    failed_count += len(wave2_success) - wave3_success_count - w3_stopped["n"]
+    skipped_count += w3_stopped["n"]
 
     await send_sse_msg(
         queue, "wave_status",

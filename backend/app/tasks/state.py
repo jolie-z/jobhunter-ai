@@ -6,37 +6,45 @@ GLOBAL_TASK_STATE: dict[str, Any] = {
     "is_processing": False,
     "current_task_id": None,
     "last_completed_task_id": None,
+    # 外审 R4-P1：同步占坑位——batch_process 校验通过即登记，覆盖 BackgroundTasks
+    # 已受理但 executor 尚未持锁的 pending 窗口（该窗口内 is_processing 与
+    # global_task_lock.locked() 均为 False，并发请求原本可穿透 409）
+    "pending_task_id": None,
 }
 
 task_status: dict[str, Any] = {}
 global_task_lock = asyncio.Lock()
 
 # 批量任务停止标志（2026-11-02 审计 P2-15）：executor/wave 批量链此前不查任何终止
-# 状态，一经启动只能等跑完（期间阻塞所有后续批量）。BATCH_STOP_REQUESTED 由 stop
-# 端点置位、批量循环每岗检查；置位同时记录目标 task_id，防止误停后续新任务
-BATCH_STOP_REQUESTED: dict[str, Any] = {"requested": False, "task_id": None}
+# 状态，一经启动只能等跑完（期间阻塞所有后续批量）。stop 端点置位、批量循环每岗检查。
+# 外审 R2-P1（A4）：由单一全局槽改为 set[task_id]——原版收尾任务的无参 clear 会把
+# 排队任务已受理的停止指令一并抹掉（前序任务 finally → clear → 排队任务全速开跑）
+BATCH_STOP_REQUESTED: set[str] = set()
 
 
 def request_batch_stop(task_id: str) -> bool:
     """请求停止批量任务（CR-B3-R1 修正；CR-B3-R2-P2 合并双分支）：运行中校验
     current_task_id，pending（已建队列、尚未持锁）直接受理——executor 启动入口
-    检查标志拒绝启动。两态任一命中即置位。"""
+    检查标志拒绝启动。两态任一命中即登记。"""
     is_running = GLOBAL_TASK_STATE.get("current_task_id") == task_id
     is_pending = (task_status.get(task_id) or {}).get("status") == "pending"
     if not (is_running or is_pending):
         return False
-    BATCH_STOP_REQUESTED["requested"] = True
-    BATCH_STOP_REQUESTED["task_id"] = task_id
+    BATCH_STOP_REQUESTED.add(task_id)
     return True
 
 
 def is_batch_stop_requested(task_id: str) -> bool:
-    return bool(BATCH_STOP_REQUESTED.get("requested")) and BATCH_STOP_REQUESTED.get("task_id") == task_id
+    return task_id in BATCH_STOP_REQUESTED
 
 
-def clear_batch_stop() -> None:
-    BATCH_STOP_REQUESTED["requested"] = False
-    BATCH_STOP_REQUESTED["task_id"] = None
+def clear_batch_stop(task_id: str | None = None) -> None:
+    """清除停止标志。外审 R2-P1（A4）：必须按 task_id 清除——收尾任务绝不误清
+    其他（排队中）任务已受理的停止指令。不传 task_id 时全清（仅测试复位用）。"""
+    if task_id is not None:
+        BATCH_STOP_REQUESTED.discard(task_id)
+    else:
+        BATCH_STOP_REQUESTED.clear()
 
 # 后台定时任务活动登记：T2/T3 定时投递等后台批量此前对前端完全不可见（不建 SSE 队列、
 # 不置 GLOBAL_TASK_STATE），用户在并发撞车时无从知晓系统正被谁占用。key 唯一对应一类

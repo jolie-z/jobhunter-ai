@@ -250,6 +250,13 @@ async def lifespan(app: FastAPI):  # noqa: ARG001  # FastAPI lifespan 协议签�
     from app.automation.scheduler import init_automation_pipeline, start_scheduler
     from app.core.pdf_renderer import close_pdf_renderer, init_pdf_renderer
 
+    # 🛡️ 远程访问启动自检最前：绑定非回环 + 无口令直接拒绝启动，不浪费后续重初始化
+    try:
+        enforce_remote_access_guard()
+    except RuntimeError as e:
+        print(f"\n{e}\n", flush=True)
+        raise
+
     # 接管 stdout/logging → 指挥页右侧实时日志流
     console_stream.install()
 
@@ -405,6 +412,15 @@ if settings.all_cors_origins:
 
 # 🌟 性能提速：大 JSON（岗位列表等）gzip 压缩后再传输，体积约降至 1/10
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+# 🛡️ 远程访问门卫（0.4.9 外审加固）：非回环来源要求 API 访问口令，回环免票。
+# 最后添加 = 最外层，先于 CORS 应答（OPTIONS 预检在守卫内显式放行）。
+from app.core.remote_access import (  # noqa: E402
+    RemoteAccessGuardMiddleware,
+    enforce_remote_access_guard,
+)
+
+app.add_middleware(RemoteAccessGuardMiddleware)
 
 # ==========================================
 # 🌟 路由挂载区 (必须在 app 实例化之后)

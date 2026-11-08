@@ -110,6 +110,29 @@ def reset_all() -> None:
         _blocked.clear()
 
 
+def snapshot_registrations() -> dict[str, dict]:
+    """登记表快照（外审 R1-P1：发射占坑回滚时恢复上一轮「继续任务」上下文用）。
+
+    create_pipeline_queue 内的 reset_all 会无条件清空上一轮阻塞登记——定时链路
+    预检失败回滚后，用户将失去「继续任务」所需的 min_rowid 等恢复上下文。
+    占坑前快照、回滚分支用 restore_registrations 原样重建即可闭合。
+    """
+    with _lock:
+        return {tid: dict(state) for tid, state in _blocked.items()}
+
+
+def restore_registrations(snapshot: dict[str, dict] | None) -> None:
+    """用快照整体重建登记表（配合 snapshot_registrations，仅用于发射回滚恢复）。
+
+    语义 = reset_all 后按快照原样回填。全局链路互斥下回滚窗口内不可能产生
+    新登记，快照即权威状态。
+    """
+    with _lock:
+        _blocked.clear()
+        for tid, state in (snapshot or {}).items():
+            _blocked[tid] = dict(state)
+
+
 def apply_outcome(summary: dict, task_id: str | None, preserved_count: int) -> dict:
     """收尾判定：本轮存在 LLM 阻塞且仍有「待AI初筛」遗留时，end 摘要打 outcome=blocked。
 

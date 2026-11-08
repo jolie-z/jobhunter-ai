@@ -367,10 +367,8 @@ async def _run_boss_task(task_id: str, city: str, keyword: str, salary: str, sta
         await platform_mutex.release_scrape("boss", owner=task_id, token=_gate_token)
         if _platform_running_tasks.get("boss") == task_id:
             _platform_running_tasks.pop("boss", None)
-        from app.tasks.state import schedule_task_cleanup, task_queues
-        if task_id in task_queues:
-            await task_queues[task_id].put('data: {"type": "end"}\n\n')
-        schedule_task_cleanup(task_id, delay_seconds=300)
+        # 外审 R1-P1（帧序）：end 帧统一由 _run_and_track 在 platform_failure 之后发送
+        # （原先 end 先入队，SSE 消费端读到 end 即断流，手动模式的失败弹窗永远收不到）
 
 async def _run_liepin_task(task_id: str, city: str, keyword: str, salary: str, start_page: int, target_jobs: int,
                            ledger_keyword: str | None = None, ledger_city: str | None = None,
@@ -418,10 +416,8 @@ async def _run_liepin_task(task_id: str, city: str, keyword: str, salary: str, s
         await platform_mutex.release_scrape("liepin", owner=task_id, token=_gate_token)
         if _platform_running_tasks.get("liepin") == task_id:
             _platform_running_tasks.pop("liepin", None)
-        from app.tasks.state import schedule_task_cleanup, task_queues
-        if task_id in task_queues:
-            await task_queues[task_id].put('data: {"type": "end"}\n\n')
-        schedule_task_cleanup(task_id, delay_seconds=300)
+        # 外审 R1-P1（帧序）：end 帧统一由 _run_and_track 在 platform_failure 之后发送
+        # （原先 end 先入队，SSE 消费端读到 end 即断流，手动模式的失败弹窗永远收不到）
 
 async def _run_51job_task(task_id: str, city: str, keyword: str, salary: str, start_page: int, target_jobs: int,
                           ledger_keyword: str | None = None, ledger_city: str | None = None,
@@ -473,10 +469,8 @@ async def _run_51job_task(task_id: str, city: str, keyword: str, salary: str, st
         await platform_mutex.release_scrape("51job", owner=task_id, token=_gate_token)
         if _platform_running_tasks.get("51job") == task_id:
             _platform_running_tasks.pop("51job", None)
-        from app.tasks.state import schedule_task_cleanup, task_queues
-        if task_id in task_queues:
-            await task_queues[task_id].put('data: {"type": "end"}\n\n')
-        schedule_task_cleanup(task_id, delay_seconds=300)
+        # 外审 R1-P1（帧序）：end 帧统一由 _run_and_track 在 platform_failure 之后发送
+        # （原先 end 先入队，SSE 消费端读到 end 即断流，手动模式的失败弹窗永远收不到）
 
 async def _run_xhs_task(task_id: str, keyword: str, target_jobs: int, sort_by: str = "general"):
     try:
@@ -527,10 +521,8 @@ async def _run_xhs_task(task_id: str, keyword: str, target_jobs: int, sort_by: s
     finally:
         if _platform_running_tasks.get("xiaohongshu") == task_id:
             _platform_running_tasks.pop("xiaohongshu", None)
-        from app.tasks.state import schedule_task_cleanup, task_queues
-        if task_id in task_queues:
-            await task_queues[task_id].put('data: {"type": "end"}\n\n')
-        schedule_task_cleanup(task_id, delay_seconds=300)
+        # 外审 R1-P1（帧序）：end 帧统一由 _run_and_track 在 platform_failure 之后发送
+        # （原先 end 先入队，SSE 消费端读到 end 即断流，手动模式的失败弹窗永远收不到）
 
 async def _run_zhilian_task(task_id: str, city: str, keyword: str, salary: str, start_page: int, target_jobs: int,
                             ledger_keyword: str | None = None, ledger_city: str | None = None,
@@ -578,10 +570,8 @@ async def _run_zhilian_task(task_id: str, city: str, keyword: str, salary: str, 
         await platform_mutex.release_scrape("zhilian", owner=task_id, token=_gate_token)
         if _platform_running_tasks.get("zhilian") == task_id:
             _platform_running_tasks.pop("zhilian", None)
-        from app.tasks.state import schedule_task_cleanup, task_queues
-        if task_id in task_queues:
-            await task_queues[task_id].put('data: {"type": "end"}\n\n')
-        schedule_task_cleanup(task_id, delay_seconds=300)
+        # 外审 R1-P1（帧序）：end 帧统一由 _run_and_track 在 platform_failure 之后发送
+        # （原先 end 先入队，SSE 消费端读到 end 即断流，手动模式的失败弹窗永远收不到）
 
 
 # ==================== 统一分发 ====================
@@ -922,6 +912,13 @@ async def _run_and_track(coro, _task_id: str, keyword: str, city: str, salary: s
                     platform, failure_reason, keyword, city, salary,
                     _task_id, master_task_id, cursor_note,
                 )
+
+        # 外审 R1-P1：子任务 end 帧统一收口到此处（覆盖闸门跳过/崩溃/正常收尾全部
+        # 路径）——保证 platform_failure 先于 end 到达消费端；end 之后才调度通道清理
+        from app.tasks.state import schedule_task_cleanup, task_queues
+        if _task_id in task_queues:
+            await task_queues[_task_id].put('data: {"type": "end"}\n\n')
+        schedule_task_cleanup(_task_id, delay_seconds=300)
 
 
 # 指挥中心弹窗/飞书通知用的平台展示名（registry.display_name 的兜底镜像）

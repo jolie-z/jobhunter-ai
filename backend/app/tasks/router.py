@@ -12,6 +12,7 @@ from app.tasks.executor import run_batch_ai_task
 from app.tasks.schemas import BatchTaskRequest
 from app.tasks.state import (
     GLOBAL_TASK_STATE,
+    global_task_lock,
     request_batch_stop,
     task_queues,
     task_status,
@@ -37,8 +38,13 @@ async def batch_process(payload: BatchTaskRequest, background_tasks: BackgroundT
         )
 
     # 批量互斥（2026-11-02 审计 P2-15）：已有批量在跑/排队时拒绝新批量（此前可无限
-    # 排队且排队即覆盖 current_task_id，/status 无参轮询从此指向 pending 新任务）
-    if GLOBAL_TASK_STATE.get("is_processing"):
+    # 排队且排队即覆盖 current_task_id，/status 无参轮询从此指向 pending 新任务）。
+    # 外审 R4-P1：pending 窗口三重防线——is_processing（持锁后）/ global_task_lock
+    # （等待中）/ pending_task_id（BackgroundTasks 已受理、executor 尚未启动的窗口，
+    # 此窗口前两者均为 False，并发请求原本仍可穿透 409）
+    if (GLOBAL_TASK_STATE.get("is_processing")
+            or global_task_lock.locked()
+            or GLOBAL_TASK_STATE.get("pending_task_id")):
         raise HTTPException(
             status_code=409,
             detail="已有批量任务正在执行，请等待完成或先停止",
@@ -46,6 +52,8 @@ async def batch_process(payload: BatchTaskRequest, background_tasks: BackgroundT
 
     task_id = str(uuid.uuid4())
     # current_task_id 延迟到 executor 真正持锁启动时才写入（原版排队即覆盖运行中任务的指针）
+    # 外审 R4-P1：pending 占坑同步登记（executor 外层 finally 兜底注销）
+    GLOBAL_TASK_STATE["pending_task_id"] = task_id
     task_queues[task_id] = asyncio.Queue()
 
     task_status[task_id] = {

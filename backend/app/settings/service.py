@@ -21,6 +21,7 @@ _SENSITIVE_KEYS = {
     "BOCHA_API_KEY", "SERPER_API_KEY", "TAVILY_API_KEY",
     "VOLC_ASR_APPID", "VOLC_ASR_TOKEN",
     "AMAP_API_KEY",
+    "API_ACCESS_TOKEN",
 }
 
 
@@ -77,6 +78,11 @@ CONFIG_GROUPS = [
     ("地图 (高德)", [
         ("AMAP_API_KEY", "API Key", True),
         ("AMAP_BASE_URL", "Base URL", False),
+    ]),
+    ("访问安全", [
+        # 远程访问门卫的口令（app/core/remote_access.py）：后端绑定 127.0.0.1 时无需配置；
+        # 绑定 0.0.0.0/局域网 IP 时必须配置，否则启动自检直接拒绝启动
+        ("API_ACCESS_TOKEN", "API 访问口令（远程访问本服务时必填，本机使用留空）", True),
     ]),
 ]
 

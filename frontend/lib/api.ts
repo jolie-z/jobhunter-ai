@@ -63,6 +63,11 @@ export const WS_BASE = getWsBase()
  * 1. 相对路径自动拼接当前最佳 API_BASE（动态感知 window.location.hostname）；
  * 2. 遇到浏览器端 Failed to fetch（如本地代理/TUN 拦截 127.0.0.1 或 localhost 互斥），自动在 localhost 与 127.0.0.1 之间进行快速故障转移重试；
  * 3. 避免未捕获的网络层异常直接打崩前端或触发 Next.js Turbopack 致命红屏。
+ *
+ * 刻意不做 API 口令注入（0.4.9 安全复审结论）：浏览器端注入口令只能构建期内联进
+ * 公开 bundle（同网段任何人可提取），形同虚设且引入泄露面。前端按部署约定只绑
+ * 127.0.0.1（README「远程访问」），浏览器一律经回环/SSH 隧道访问后端免票；后端
+ * 访问口令仅面向程序化 API 集成（脚本/服务间调用直接携带 X-API-Token 头）。
  */
 export async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
   const base = getApiBase()

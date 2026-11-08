@@ -30,6 +30,9 @@ async function fetchResumeData(recordId?: string, source?: string, previewId?: s
     throw new Error('Missing record_id or preview_id');
   }
 
+  // 不做 SSR 口令代填（0.4.9 安全复审结论）：打印页对任意来访请求无条件代填
+  // BACKEND_API_TOKEN 会给同网段设备留免鉴权代取后端数据的旁路。部署约定前端仅绑
+  // 127.0.0.1（desktop 壳 -H / README npm start -H），SSR fetch 走回环免票。
   const res = await fetch(url.toString(), {
     cache: 'no-store',
   });

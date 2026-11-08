@@ -47,6 +47,26 @@ def extract_record_id(job_id: str) -> str:
         return parts[-1]
     return job_id
 
+def _sanitize_resume_raw_text(raw_text: str) -> str:
+    """简历「结构化数据」读取的统一净化出口（get_active_resume_from_feishu 与
+    get_resume_text_by_id 两条读取路径共用，防脱敏口径漂移）。
+
+    - 合法 JSON：剥掉 personalInfo 后返回（联系方式不进大模型 Prompt）；
+    - 解析失败 = 内容不可信（personalInfo 无法按 key 剥离）：绝不原样返回——
+      那会把 personalInfo 里的手机号/邮箱明文送进大模型 Prompt，与成功路径形成
+      安全双标（0.4.9 外审加固）。降级：正则全文擦除联系方式后返回。
+    """
+    try:
+        data_dict = json.loads(raw_text)
+    except json.JSONDecodeError:
+        from app.core.resume_parser import scrub_contact_info
+        print("⚠️ 简历「结构化数据」不是合法 JSON，已按正则擦除联系方式后降级返回")
+        return scrub_contact_info(raw_text.strip())
+    if isinstance(data_dict, dict):
+        data_dict.pop("personalInfo", None)
+    return json.dumps(data_dict, ensure_ascii=False)
+
+
 def get_active_resume_from_feishu() -> str:
     """从飞书配置中心读取【启用】状态的简历内容。"""
     try:
@@ -63,14 +83,8 @@ def get_active_resume_from_feishu() -> str:
         resp.raise_for_status()
         items = resp.json().get("data", {}).get("items", [])
         if items:
-            import json
             raw_text = feishu_field_to_plain_str(items[0].get("fields", {}).get("结构化数据", ""))
-            try:
-                data_dict = json.loads(raw_text)
-                data_dict.pop("personalInfo", None)
-                return json.dumps(data_dict, ensure_ascii=False)
-            except json.JSONDecodeError:
-                return raw_text.strip()
+            return _sanitize_resume_raw_text(raw_text)
         return ""
     except Exception as e:
         print(f"❌ 读取飞书云端简历失败: {e}")
@@ -127,8 +141,17 @@ def get_resume_photo_url(record_id: str = "") -> str | None:
                    f"/tables/{settings.FEISHU_TABLE_ID_RESUMES}/records/{record_id}")
             resp = safe_feishu_request("GET", url, headers=headers, timeout=15)
             resp.raise_for_status()
-            fields = resp.json().get("data", {}).get("record", {}).get("fields", {}) or {}
-            return extract_photo_url(fields.get("照片"))
+            body = resp.json()
+            # 外审 R2-P1（A3）：飞书 OpenAPI 业务错误（记录不存在/限流/字段权限）常以
+            # HTTP 200 + code!=0 返回——不校验业务码会把「读取失败」误判成
+            # 「确认无照片」（""），调用方据 "" 清掉烘焙旧值，有照片渲染成无照片。
+            # 仅在确认拿到目标记录后，才允许以照片字段空 → ""（确认无照片）
+            if body.get("code") != 0 or not body.get("data"):
+                return None
+            record = body["data"].get("record")
+            if not record:
+                return None
+            return extract_photo_url((record.get("fields") or {}).get("照片"))
         url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{settings.FEISHU_APP_TOKEN}/tables/{settings.FEISHU_TABLE_ID_RESUMES}/records/search"
         payload = {
             "filter": {
@@ -138,9 +161,14 @@ def get_resume_photo_url(record_id: str = "") -> str | None:
         }
         resp = safe_feishu_request("POST", url, headers=headers, json=payload, timeout=15)
         resp.raise_for_status()
-        items = resp.json().get("data", {}).get("items", [])
+        body = resp.json()
+        if body.get("code") != 0 or not body.get("data"):
+            return None
+        items = body["data"].get("items") or []
         if not items:
-            return ""
+            # 未命中启用简历：无法确认「记录存在且照片字段为空」，按读取失败处理
+            # （保留烘焙旧值），绝不据此清除照片
+            return None
         return extract_photo_url(items[0].get("fields", {}).get("照片"))
     except Exception as e:
         print(f"❌ 读取简历照片字段失败: {e}")
@@ -309,12 +337,7 @@ def get_resume_text_by_id(record_id: str) -> str:
             return ""
         fields = data.get("data", {}).get("record", {}).get("fields", {})
         raw_text = feishu_field_to_plain_str(fields.get("结构化数据", ""))
-        try:
-            data_dict = json.loads(raw_text)
-            data_dict.pop("personalInfo", None)
-            return json.dumps(data_dict, ensure_ascii=False)
-        except json.JSONDecodeError:
-            return raw_text.strip()
+        return _sanitize_resume_raw_text(raw_text)
     except Exception as e:
         print(f"⚠️ 读取指定简历异常 {record_id}: {e}")
         return ""

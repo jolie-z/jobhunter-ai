@@ -200,6 +200,17 @@ async def _handle_rewrite(job_id: str, record_id: str, job_name: str, jd_text: s
     except ValueError as ve:
         # B5：AI 返回格式异常同样按岗位失败抛出，不能 return None 让主循环虚报 success
         await send_sse_msg(queue, "error", ERR_AI_FORMAT, job_id=job_id)
+        # 外审 R2-P1（A4）：台账必须在早退抛出前登记——否则改写格式异常不进
+        # 「执行失败」Tab，与 wave_pipeline 双分支统一入账口径不一致
+        try:
+            record_delivery_failure(
+                job_id,
+                error=f"AI 改写简历失败（返回格式异常）: {ve}"[:200],
+                step=STEP_RESUME_GREETING,
+                job_name=job_name,
+            )
+        except Exception as _ledger_e:
+            logger.warning("⚠️ 岗位 %s 失败台账登记异常（不影响失败判定）: %s", job_id, _ledger_e)
         raise RuntimeError(f"AI 返回格式异常: {ve}") from ve
 
     # ❌ 前缀错误串闸（2026-11-01 线上输出截断复盘，与 workflow/wave_pipeline 同款）：
@@ -207,6 +218,16 @@ async def _handle_rewrite(job_id: str, record_id: str, job_name: str, jd_text: s
     # engine_facade 统一收敛，走到这里仍是 ❌ = 重试耗尽，按岗位失败显式抛出
     if not md_resume or md_resume.lstrip().startswith("❌"):
         await send_sse_msg(queue, "error", ERR_AI_FORMAT, job_id=job_id)
+        # 外审 R2-P1（A4）：同上——截断/空输出失败先入台账再抛出
+        try:
+            record_delivery_failure(
+                job_id,
+                error=f"AI 改写简历失败: {(md_resume or '返回为空').lstrip()[:120]}"[:200],
+                step=STEP_RESUME_GREETING,
+                job_name=job_name,
+            )
+        except Exception as _ledger_e:
+            logger.warning("⚠️ 岗位 %s 失败台账登记异常（不影响失败判定）: %s", job_id, _ledger_e)
         raise RuntimeError(f"AI 改写简历失败: {(md_resume or '返回为空').lstrip()[:120]}")
 
     from ai_agents.engine_facade import process_greeting_generation
@@ -740,8 +761,14 @@ async def run_batch_ai_task(
     """
     from app.core.llm_gate import interactive_llm_channel
 
-    with interactive_llm_channel():
-        await _run_batch_ai_task_body(task_id, task_type, job_ids, queue, scheduled_at)
+    try:
+        with interactive_llm_channel():
+            await _run_batch_ai_task_body(task_id, task_type, job_ids, queue, scheduled_at)
+    finally:
+        # 外审 R4-P1：pending 占坑兜底释放——锁等待期被取消、启动前早退等一切
+        # 路径都必须注销，否则后续批量请求永久 409
+        if GLOBAL_TASK_STATE.get("pending_task_id") == task_id:
+            GLOBAL_TASK_STATE["pending_task_id"] = None
 
 
 async def _run_batch_ai_task_body(
@@ -767,10 +794,14 @@ async def _run_batch_ai_task_body(
             await send_sse_msg(queue, "warning", "⏹️ 任务已按停止指令取消（尚未开始处理岗位）")
             await queue.put('data: {"type": "end"}\n\n')
             schedule_task_cleanup(task_id)
-            clear_batch_stop()
+            clear_batch_stop(task_id)  # 外审 R2-P1（A4）：只清自己的停止登记
             return
         GLOBAL_TASK_STATE["is_processing"] = True
         GLOBAL_TASK_STATE["current_task_id"] = task_id
+        # 外审 R5-P2：占坑语义只覆盖 pending 窗口——持锁即注销，避免运行期观测
+        # GLOBAL_TASK_STATE 误读为仍有排队任务（外层 finally 保留为未持锁早退兜底）
+        if GLOBAL_TASK_STATE.get("pending_task_id") == task_id:
+            GLOBAL_TASK_STATE["pending_task_id"] = None
         try:
             if task_id not in task_status:
                 task_status[task_id] = {"job_ids": list(job_ids), "total": len(job_ids), "completed": 0}
@@ -1011,7 +1042,7 @@ async def _run_batch_ai_task_body(
         finally:
             GLOBAL_TASK_STATE["is_processing"] = False
             from app.tasks.state import clear_batch_stop
-            clear_batch_stop()
+            clear_batch_stop(task_id)  # 外审 R2-P1（A4）：只清自己的停止登记，绝不误清排队任务
             GLOBAL_TASK_STATE["last_completed_task_id"] = task_id
             if GLOBAL_TASK_STATE.get("current_task_id") == task_id:
                 GLOBAL_TASK_STATE["current_task_id"] = None

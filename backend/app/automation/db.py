@@ -258,7 +258,15 @@ def get_autopilot_config() -> dict[str, Any]:
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM automation_configs WHERE id = 1")
+        try:
+            cursor.execute("SELECT * FROM automation_configs WHERE id = 1")
+        except sqlite3.OperationalError as _e:
+            if "no such table" not in str(_e).lower():
+                raise  # 外审 R5-P2：锁竞争等其余 OperationalError 原样上抛，不做写锁自愈
+            # 隔离测试库/全新库未跑过建表 init 时自愈一次（init_autopilot_db 幂等），
+            # 不再把缺表 OperationalError 炸给调用方（resume_batch 冒烟曾因此红灯）
+            init_autopilot_db()
+            cursor.execute("SELECT * FROM automation_configs WHERE id = 1")
         row = cursor.fetchone()
         if row:
             try:

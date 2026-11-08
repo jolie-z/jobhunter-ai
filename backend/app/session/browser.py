@@ -693,8 +693,7 @@ def get_all_platform_sessions() -> list:
                 # 猎聘加固（2026-11-01）：猎聘匿名首页亦不在 /login 上，不能仅凭 Tab URL 判定 healthy。
                 # 经本地凭证双校验收敛真实状态（Cookie 文件有效性 + profile 登录键实证，耗时 < 5ms）：
                 from .health_checker import (
-                    _judge_login_keys,
-                    _read_login_keys_via_profile_db,
+                    check_liepin_login_evidence,
                     is_liepin_cookie_file_valid,
                 )
                 cookie_file_valid = False
@@ -704,17 +703,28 @@ def get_all_platform_sessions() -> list:
                     logger.warning(f"[Session] 猎聘 Cookie 文件有效性检查异常: {e}")
                 if cookie_file_valid:
                     message = f"{message}；Cookie 凭证有效"
-                    state_val = "healthy"
+                    # 外审 R2-P1（A3）：不反向抬升——CDP 已检出异常/失效态时，本地文件
+                    # 未过期不代表服务端会话仍有效（服务端踢下线而本地 expires 未到期），
+                    # 面板如实保留 CDP 判定，绝不强行改写 healthy
                 else:
-                    profile_logged_in = False
                     try:
-                        profile_keys = _read_login_keys_via_profile_db(cfg.profile_dir)
-                        profile_logged_in = _judge_login_keys(profile_keys) if profile_keys else False
+                        # 外审 R2-P1（A3）：端口 UP 运行态不得走离线 SQLite 读取——扫码
+                        # 新登录的 Cookie 尚未刷入 WAL、Windows 独占锁 Cookies 文件，
+                        # 会把刚扫码的用户持续误判 expired；改走双模实证（端口 UP 时
+                        # CDP 直读内存 cookie，读失败才回退磁盘库）
+                        profile_logged_in = check_liepin_login_evidence(cfg.port, cfg.profile_dir or None)
                     except Exception as e:
-                        logger.warning(f"[Session] 猎聘 profile 登录态检查异常: {e}")
+                        logger.warning(f"[Session] 猎聘登录实证检查异常: {e}")
+                        profile_logged_in = False
                     if profile_logged_in:
-                        message = f"{message}；浏览器登录态有效；Cookie 文件待自愈"
-                        state_val = "degraded"
+                        # 外审 R5-P2：文案与状态自洽——「登录态有效；待自愈」仅在
+                        # healthy 基调下成立；CDP 已检出异常态（服务端踢下线而内存
+                        # cookie 未到期）时保留异常提示并注明差异，不反向抬升状态
+                        if state_val == "healthy":
+                            message = f"{message}；浏览器登录态有效；Cookie 文件待自愈"
+                            state_val = "degraded"
+                        else:
+                            message = f"{message}；本地内存 Cookie 未到期但 CDP 已检出会话失效"
                     else:
                         file_desc = "Cookie 文件已失效" if (cfg.legacy_cookie_file and os.path.exists(cfg.legacy_cookie_file)) else "缺少 Cookie 文件"
                         message = f"{file_desc}且浏览器未登录（请点击唤起浏览器扫码登录）"

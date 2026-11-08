@@ -22,6 +22,8 @@ export const dynamic = 'force-dynamic';
 async function fetchJobResumeData(jobId: string): Promise<ResumeData | null> {
   try {
     // 🌟 列表接口已瘦身（不含AI改写JSON等大文本），改用单岗位详情接口按需获取
+    // （不做 SSR 口令代填：部署约定前端仅绑 127.0.0.1，SSR fetch 走回环免票，
+    //   无条件代填会给同网段设备留免鉴权代取旁路——0.4.9 安全复审结论）
     const res = await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/detail`, { cache: 'no-store' });
     if (!res.ok) {
       throw new Error(`Failed to load job detail (status ${res.status}).`);

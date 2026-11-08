@@ -126,6 +126,11 @@ async def run_full_auto_pipeline(
     # 不能把幽灵 task_id 留在 current_pipeline 上，否则前端会把从未运行的链路当
     # 服务端当前任务、清掉上一轮看板）。
     prev_pipeline = pb.get_current_pipeline()
+    # 外审 R1-P1：create_pipeline_queue 内的 reset_all 会无条件清空上一轮阻塞登记——
+    # 定时链路预检失败回滚后，用户将失去「继续任务」所需上下文（min_rowid 等）。
+    # 占坑前快照、回滚分支原样恢复（登记表此时无并发写入者，快照即权威状态）
+    from app.automation import pipeline_blocked as _blocked_mod
+    _prev_blocked_snapshot = _blocked_mod.snapshot_registrations()
     pipeline_task_id = f"pipeline_{uuid.uuid4().hex[:8]}"
     pb.create_pipeline_queue(pipeline_task_id)
     pb.set_current_pipeline(pipeline_task_id, True)
@@ -145,10 +150,13 @@ async def run_full_auto_pipeline(
     finally:
         if not _launched:
             try:
+                # 外审 R4-P2：先恢复登记表再收尾占坑——恢复期间抛异常时不至于把
+                # 链路占坑释放掉而登记却没恢复（恢复是本分支的存在意义，优先执行）
+                _blocked_mod.restore_registrations(_prev_blocked_snapshot)
                 pb.set_current_pipeline(prev_pipeline.get("task_id"), bool(prev_pipeline.get("running")))
                 pb.discard_pipeline_queue(pipeline_task_id)
                 abort_mod.end_pipeline()
-                logger.warning("⚠️ [发射占坑] 预检/推导未通过，已恢复占坑前链路状态并释放登记: %s", pipeline_task_id)
+                logger.warning("⚠️ [发射占坑] 预检/推导未通过，已恢复占坑前链路状态（含阻塞登记）并释放登记: %s", pipeline_task_id)
             except Exception as _rollback_e:
                 logger.error("❌ [发射占坑] 占坑状态回滚失败，需人工检查 current_pipeline: %s", _rollback_e)
 
