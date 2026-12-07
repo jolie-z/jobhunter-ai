@@ -46,13 +46,15 @@
 > 💻 **真实使用**：请前往 **[客户端下载](#download)**（支持 Windows / macOS），安装完成即可开箱即用！  
 > 📖 **新手起步**：参阅 **[使用指南](https://jobhunter.joliezeng.top/guide/pipeline)** 配置大模型 API Key 并连接飞书，即可立即启动全自动求职。
 
+> ⚠️ **源码更新说明**：本仓库自 v0.5.0 起不再同步源码，仅更新版本号、Release 与安装包下载链接；仓库内源码为历史快照，最新源码以私有开发仓为准。
+
 <a id="download"></a>
-## 📦 下载桌面客户端（v0.4.9）
+## 📦 下载桌面客户端（v0.5.2）
 
 | 平台 | 安装包 |
 | :--- | :--- |
-| 🪟 **Windows x64**（Win10 / Win11） | **[⬇️ 下载 Windows 安装包 .exe](https://github.com/jolie-z/jobhunter-ai/releases/latest/download/JobHunter.Windows.x64.0.4.9.exe)** |
-| 🍎 **macOS Apple Silicon**（M 系列） | **[⬇️ 下载 macOS 安装包 .dmg](https://github.com/jolie-z/jobhunter-ai/releases/latest/download/JobHunter-mac-arm64.dmg)** |
+| 🪟 **Windows x64**（Win10 / Win11） | **[⬇️ 下载 Windows 安装包 .exe](https://github.com/jolie-z/jobhunter-ai/releases/latest/download/JobHunter-Setup-0.5.2.exe)** |
+| 🍎 **macOS Apple Silicon**（M 系列） | **[⬇️ 下载 macOS 安装包 .dmg](https://github.com/jolie-z/jobhunter-ai/releases/latest/download/JobHunter-0.5.2-mac-arm64.dmg)** |
 
 > 💡 下载链接始终指向最新版本；更新日志见 **[Releases 页面](https://github.com/jolie-z/jobhunter-ai/releases)**。
 > 🍎 **macOS 用户**：如首次打开提示「已损坏，无法打开」，请看下方 [macOS 安装说明](#macos-安装说明)。
@@ -74,13 +76,10 @@
 xattr -cr /Applications/JobHunter.app
 ```
 
-**方式二：加 QQ 交流群，从「群文件」直接下载（更省心）**
+**方式二：查看官网下载页的 macOS 安装说明**
 
-QQ 下载的文件不会触发上述拦截。进群（群号 **1129980650**）后从「群文件」获取安装包，开箱即用，还能第一时间收到新版本推送：
-
-<p align="center">
-  <img src="docs/images/qq-group-qr.jpg" width="220" alt="JobHunter QQ 交流群二维码">
-</p>
+打开 **[官网下载页](https://jobhunter.joliezeng.top/download)**，页面内有完整的终端命令、系统设置放行步骤和最新安装包。  
+注意：通过 QQ / 微信传输的安装包同样会带 macOS 隔离标记，不能绕过「已损坏」提示。
 
 <a id="why-jobhunter"></a>
 ## <span style="color: #3b82f6;">Why</span> <span style="color: #06b6d4;">JobHunter</span>？
