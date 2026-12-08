@@ -24,7 +24,10 @@ from ai_agents.engine_facade import (
     RewriteResult,
     process_resume_rewrite_detailed,
 )
-from ai_agents.markdown_to_json import parse_markdown_to_json
+from ai_agents.markdown_to_json import (
+    parse_markdown_to_json,
+    preserve_resume_module_order,
+)
 from ai_agents.skills.skill_contract import get_skill_contract
 from ai_agents.skills.skill_dirs import (
     extract_files_from_skill_output,
@@ -372,6 +375,7 @@ async def finalize(
             })
         try:
             parsed_json = await asyncio.to_thread(parse_markdown_to_json, result.markdown)
+            parsed_json = preserve_resume_module_order(parsed_json, context.src_struct)
         except Exception as e:
             raise SkillRewriteEngineError(f"解析 Markdown 为 JSON 失败: {e}", status_code=502)
 

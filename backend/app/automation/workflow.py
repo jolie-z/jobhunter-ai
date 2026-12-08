@@ -488,8 +488,12 @@ async def rewrite_node(state: JobApplicationState) -> dict[str, Any]:
     rewrite_v2 = None
     if md_resume and not md_resume.lstrip().startswith("❌"):
         try:
-            from ai_agents.markdown_to_json import parse_markdown_to_json
+            from ai_agents.markdown_to_json import (
+                parse_markdown_to_json,
+                preserve_resume_module_order,
+            )
             rewrite_v2 = await asyncio.to_thread(parse_markdown_to_json, md_resume)
+            rewrite_v2 = preserve_resume_module_order(rewrite_v2, resume_text)
             # 🌟 核心缝合：如果解析出的 V2 简历缺少 personalInfo，从飞书基准启用简历库拉取并缝合
             if rewrite_v2 and (not rewrite_v2.get("personalInfo") or not rewrite_v2.get("personalInfo", {}).get("name")):
                 try:

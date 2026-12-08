@@ -109,6 +109,7 @@ def parse_markdown_to_json(markdown_content: str) -> Dict[str, Any]:
 }
 
 说明：
+- `moduleOrder` 必须严格按输入 Markdown 中各大模块标题（`#` / `##`）出现的先后顺序填写。下面 JSON 中的顺序只是字段示例，不能作为输出顺序。
 - **【自动排版规则 - 极其重要】**：在提取过程中，请务必应用以下排版规则，将 Markdown 完美镶嵌在 JSON 中！
   1. 对每条亮点/工作经历中的**核心关键词（如具体技能、数据、核心成果等）使用加粗**（`**关键词**`），提高扫描效率。
   2. 所有的子弹点（即数组中的每一项描述）结尾**绝对不要使用句号（。）**，请直接去掉结尾句号，保持干净利落。
@@ -185,16 +186,65 @@ def parse_markdown_to_json(markdown_content: str) -> Dict[str, Any]:
         logger.exception(f"解析 Markdown 为 JSON 失败: {e}")
         return {"error": str(e), "original_markdown": markdown_content}
 
-def convert_and_stitch_resume(md_resume: str) -> str:
+
+def _coerce_resume_structure(source_resume: Any) -> dict | None:
+    """把底稿 JSON 文本或对象归一为字典；无效输入不影响改写结果。"""
+    if isinstance(source_resume, dict):
+        return source_resume
+    if not isinstance(source_resume, str) or not source_resume.strip():
+        return None
+    try:
+        parsed = json.loads(source_resume.lstrip("\ufeff"))
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def preserve_resume_module_order(parsed_json: dict, source_resume: Any) -> dict:
+    """继承底稿的大模块顺序，并把改写稿新增模块追加在末尾。"""
+    if not isinstance(parsed_json, dict) or parsed_json.get("error"):
+        return parsed_json
+
+    source = _coerce_resume_structure(source_resume)
+    source_order = source.get("moduleOrder") if source else None
+    if not isinstance(source_order, list) or not source_order:
+        return parsed_json
+
+    rewritten_order = parsed_json.get("moduleOrder")
+    if not isinstance(rewritten_order, list):
+        rewritten_order = []
+
+    ordered_modules = []
+    seen = set()
+    for key in [*source_order, *rewritten_order]:
+        if isinstance(key, str) and key and key not in seen:
+            ordered_modules.append(key)
+            seen.add(key)
+    custom_modules = parsed_json.get("customModules")
+    if isinstance(custom_modules, dict):
+        for key in custom_modules:
+            if isinstance(key, str) and key and key not in seen:
+                ordered_modules.append(key)
+                seen.add(key)
+
+    parsed_json["moduleOrder"] = ordered_modules
+
+    return parsed_json
+
+
+def convert_and_stitch_resume(md_resume: str, source_resume: Any = None) -> str:
     """
     将 process_resume_rewrite 吐出的纯 Markdown 转换成完整的 JSON 结构，
     并自动从飞书中拉取原版简历的 personalInfo 和 education 拼接进去。
+    `source_resume` 用于让改写 JSON 沿用本次改写实际使用的底稿模块顺序。
     """
     parsed_json = parse_markdown_to_json(md_resume)
+    source_layout = _coerce_resume_structure(source_resume)
     
     # 尝试从飞书提取个人信息和教育背景
     original_personal_info = {}
     original_education = []
+    original_resume_structure = None
     
     try:
         import requests
@@ -218,6 +268,8 @@ def convert_and_stitch_resume(md_resume: str) -> str:
                 if raw_text:
                     import json
                     data_dict = json.loads(raw_text)
+                    if isinstance(data_dict, dict):
+                        original_resume_structure = data_dict
                     original_personal_info = data_dict.get("personalInfo", {})
                     original_education = data_dict.get("education", [])
     except Exception as e:
@@ -240,6 +292,11 @@ def convert_and_stitch_resume(md_resume: str) -> str:
     # 缝合 education (如果改写后的缺失)
     if "education" not in parsed_json or not parsed_json["education"]:
         parsed_json["education"] = original_education
+
+    parsed_json = preserve_resume_module_order(
+        parsed_json,
+        source_layout or original_resume_structure,
+    )
         
     import json
     return json.dumps(parsed_json, ensure_ascii=False)

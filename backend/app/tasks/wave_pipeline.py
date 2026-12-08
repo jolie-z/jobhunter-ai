@@ -488,7 +488,10 @@ async def run_wave_evaluation_pipeline(
                 raise RuntimeError(f"AI 改写简历失败: {reason}")
 
             fields_to_update = {
-                "打招呼语": greeting, "AI改写JSON": convert_and_stitch_resume(md_resume),
+                "打招呼语": greeting, "AI改写JSON": convert_and_stitch_resume(
+                    md_resume,
+                    source_resume=resume_text,
+                ),
                 "跟进状态": STATUS_MANUAL_REVIEW,
             }
             write_ok = await asyncio.to_thread(update_feishu_record, rid, fields_to_update, _ccfg.FEISHU_TABLE_ID_JOBS)

@@ -658,7 +658,10 @@ def evaluate_single_job(job_data, resume_text, company_intel: str = "", preferen
                 # 截断等失败返回非空 ❌ 串，绝不能转成空壳 JSON 写回飞书。截断重试已在
                 # engine_facade 统一收敛，走到这里仍是 ❌ = 重试耗尽，跳过写回保留原状态
                 if rewrite_result and not rewrite_result.lstrip().startswith("❌"):
-                    update_data["AI改写JSON"] = convert_and_stitch_resume(rewrite_result)
+                    update_data["AI改写JSON"] = convert_and_stitch_resume(
+                        rewrite_result,
+                        source_resume=resume_text,
+                    )
 
                 from app.core.utils import is_greeting_supported_platform
                 target_platform = platform or job_data.get("platform", "未知渠道")
@@ -865,7 +868,10 @@ def run_smart_evaluation(target_records=None, task_mode="auto"):
             # 如果大模型返回的是字典，必须用 dumps 转为带双引号的合法 JSON，否则转为纯字符串
             final_rewrite = json.dumps(rewrite_res, ensure_ascii=False) if isinstance(rewrite_res, dict) else str(rewrite_res)
             from ai_agents.markdown_to_json import convert_and_stitch_resume
-            stitched_json_str = convert_and_stitch_resume(rewrite_res)
+            stitched_json_str = convert_and_stitch_resume(
+                rewrite_res,
+                source_resume=resume_text,
+            )
 
             # 直接组装回写数据
             update_data = {

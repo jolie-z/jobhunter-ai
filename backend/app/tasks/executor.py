@@ -266,7 +266,10 @@ async def _handle_rewrite(job_id: str, record_id: str, job_name: str, jd_text: s
         )
 
         from ai_agents.markdown_to_json import convert_and_stitch_resume
-        stitched_json_str = convert_and_stitch_resume(md_resume)
+        stitched_json_str = convert_and_stitch_resume(
+            md_resume,
+            source_resume=resume_text,
+        )
 
         fields_to_update = {
             "打招呼语": greeting,
