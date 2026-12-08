@@ -46,7 +46,9 @@ def _post_process_array(arr: list) -> list:
         
     return new_arr
 
-def parse_markdown_to_json(markdown_content: str) -> Dict[str, Any]:
+def parse_markdown_to_json(
+    markdown_content: str, *, module_sections: dict[str, str] | None = None
+) -> Dict[str, Any]:
     """
     轻量级后置解析器，将 Skill 生成的高质量 Markdown 原封不动地结构化为 ResumeDataV2 JSON。
     """
@@ -121,9 +123,19 @@ def parse_markdown_to_json(markdown_content: str) -> Dict[str, Any]:
 - 对于 `summary` 字符串，请直接在段落之间保留 `\n\n` 换行符。**极度注意：只提取总结正文内容，绝对不能把模块的大标题（如 `## 💡 个人总结`）给提取进去！**
 - `personalInfo` 直接返回空对象 `{}` 即可，后续代码会自动合并。
 
-以下是需要解析的 Markdown 内容：
 """
-    prompt += f"\n{markdown_content}\n"
+    if module_sections is None:
+        prompt += f"\n以下是需要解析的 Markdown 内容：\n{markdown_content}\n"
+    else:
+        prompt += (
+            "\n以下输入是按模块 ID 分隔好的 JSON 对象。每个值只包含该 ID 的 Markdown 正文。"
+            "不要推断模块归属或根据内容迁移条目，必须按输入 ID 原样映射到输出。"
+            "summary、workExperience、personalProjects、education、additional 直接用同名字段；"
+            "其余 ID 放入 customModules 同名键，值是由 title、company、years、description 组成的条目数组。"
+            "没有条目标头的自定义模块用一个条目的 description 承载原正文。"
+            "moduleOrder 和 moduleTitles 由程序从底稿设置，此处可留空。"
+            f"\n{json.dumps(module_sections, ensure_ascii=False)}\n"
+        )
     
     try:
         # 结构化提取任务关闭推理思考（2026-10-23 工单：思考计入输出预算且对纯提取无增益）
@@ -201,7 +213,7 @@ def _coerce_resume_structure(source_resume: Any) -> dict | None:
 
 
 def preserve_resume_module_order(parsed_json: dict, source_resume: Any) -> dict:
-    """继承底稿的大模块顺序，并把改写稿新增模块追加在末尾。"""
+    """继承底稿的大模块顺序与原始标题，并把改写稿新增模块追加在末尾。"""
     if not isinstance(parsed_json, dict) or parsed_json.get("error"):
         return parsed_json
 
@@ -228,6 +240,20 @@ def preserve_resume_module_order(parsed_json: dict, source_resume: Any) -> dict:
                 seen.add(key)
 
     parsed_json["moduleOrder"] = ordered_modules
+
+    # AI 模板会把标准模块名归一成默认标题（例如“教育背景”），
+    # 这里以所选底稿中的 moduleTitles 为准，保留用户自己的原始分区名称。
+    source_titles = source.get("moduleTitles") if source else None
+    if isinstance(source_titles, dict):
+        rewritten_titles = parsed_json.get("moduleTitles")
+        if not isinstance(rewritten_titles, dict):
+            rewritten_titles = {}
+        else:
+            rewritten_titles = dict(rewritten_titles)
+        for key, title in source_titles.items():
+            if isinstance(key, str) and key and isinstance(title, str) and title.strip():
+                rewritten_titles[key] = title
+        parsed_json["moduleTitles"] = rewritten_titles
 
     return parsed_json
 

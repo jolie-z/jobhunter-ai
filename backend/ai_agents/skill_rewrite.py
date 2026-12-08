@@ -105,6 +105,35 @@ def format_diagnosis_context(diagnosis_dict: dict) -> str:
     return "\n\n".join(sections)
 
 
+def _format_resume_title_context(original_resume: str) -> str:
+    """从 JSON 底稿提取原始模块标题，覆盖官方模板中的示例标题。"""
+    try:
+        source = json.loads(original_resume) if isinstance(original_resume, str) else None
+    except (TypeError, json.JSONDecodeError):
+        return ""
+    if not isinstance(source, dict):
+        return ""
+
+    raw_titles = source.get("moduleTitles")
+    titles = raw_titles if isinstance(raw_titles, dict) else {}
+
+    title_lines = [
+        f"- {key}：{title.strip()}"
+        for key, title in titles.items()
+        if isinstance(key, str) and key and isinstance(title, str) and title.strip()
+    ]
+    if not title_lines:
+        return ""
+
+    lines = [
+        "## 所选底稿的模块标题（优先于下方所有模板示例）",
+        "最终 Markdown 必须逐字保留以下模块标题；不得把标题改成常见叫法或模板默认名称。",
+    ]
+    lines.extend(title_lines)
+    lines.append("上方标题映射是最终输出的唯一标题来源；下方示例中的标题仅说明内容格式，不可覆盖或改写原始标题。")
+    return "\n".join(lines)
+
+
 def assemble_adaptive_prompt(
     system_prompt: str,
     original_resume: str,
@@ -120,6 +149,9 @@ def assemble_adaptive_prompt(
     4. 根据 include_diagnosis 决定是否附带诊断报告
     """
     diagnosis_formatted = format_diagnosis_context(diagnosis_dict) if (include_diagnosis and diagnosis_dict) else ""
+    title_context = _format_resume_title_context(original_resume)
+    if title_context:
+        system_prompt = f"{system_prompt.rstrip()}\n\n{title_context}"
 
     has_resume_var = any(ph in system_prompt for ph in ["{{resume}}", "$RESUME", "{{RESUME}}", "{{ resume }}"])
     has_jd_var = any(ph in system_prompt for ph in ["{{jd}}", "$JD", "{{JD}}", "{{ jd }}"])
@@ -165,7 +197,8 @@ def run_skill_based_rewrite(
     job_name: str = "",
     skill_id: str = "",
     include_diagnosis: bool = True,
-    on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None
+    on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    module_ids: tuple[str, ...] = (),
 ) -> Tuple[str, Dict]:
     """官方单文件剧本（非多文件技能包）的标准 Prompt 重构引擎。
 
@@ -204,6 +237,11 @@ def run_skill_based_rewrite(
             _emit("step_start", {"step": 1, "max_turns": 4, "message": "📜 已装载官方改写剧本 (resume_rewrite)"})
         except FileNotFoundError:
             return f"❌ 找不到简历重构策略文件: {skill_file_path}", {}
+
+    if module_ids:
+        from .resume_rewrite_layout import keyed_heading_instructions, split_keyed_resume
+
+        system_prompt = f"{system_prompt.rstrip()}\n\n{keyed_heading_instructions(module_ids)}"
 
     final_system_prompt, user_prompt = assemble_adaptive_prompt(
         system_prompt=system_prompt,
@@ -332,6 +370,12 @@ def run_skill_based_rewrite(
         # ── 证据强度标签清理（确保输出简历无 [稳] [需补证] 尾缀） ──
         final_md = re.sub(r'\s*\[(?:稳|需补证|补证后可用)\]', '', final_md)
         confidence_summary = {"stable": 0, "need_evidence": 0, "after_evidence": 0}
+
+        if module_ids:
+            try:
+                split_keyed_resume(final_md, module_ids)
+            except ValueError as exc:
+                return f"❌ 简历定制失败：{exc}", _empty_usage
 
         usage = response.usage
         cached = 0

@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,11 @@ from ai_agents.engine_facade import (
 from ai_agents.markdown_to_json import (
     parse_markdown_to_json,
     preserve_resume_module_order,
+)
+from ai_agents.resume_rewrite_layout import (
+    base_module_ids,
+    build_resume_from_base,
+    split_keyed_resume,
 )
 from ai_agents.skills.skill_contract import get_skill_contract
 from ai_agents.skills.skill_dirs import (
@@ -88,6 +93,9 @@ class SkillRewriteContext:
     resume_record_id: str = ""
     clean_id: str = ""
     clean_rid: str = ""
+    source_resume_record_id: str = ""
+    company_name: str = ""
+    platform: str = ""
     diagnosis: dict = field(default_factory=dict)
     original_resume_override: str = ""
     src_struct: dict | None = None
@@ -103,6 +111,7 @@ class SkillRewriteContext:
     contract: dict = field(default_factory=dict)
     result_kind: str = "resume"
     has_resume_output: bool = True
+    module_ids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -183,6 +192,18 @@ async def resolve_context(payload: Any) -> SkillRewriteContext:
             # 飞书读取异常不判 404（旧异步通道同样继续）；只有明确查无记录才 404
             if not record and not diagnosis_error:
                 raise SkillRewriteValidationError("Job not found", status_code=404)
+            if record:
+                job_fields = record.get("fields", {})
+                context.company_name = _safe_extract_text(
+                    job_fields.get("公司名称", "")
+                ).strip()
+                context.job_name = (
+                    _safe_extract_text(job_fields.get("岗位名称", "")).strip()
+                    or context.job_name
+                )
+                context.platform = _safe_extract_text(
+                    job_fields.get("招聘平台", "")
+                ).strip()
 
     # ===== 2. 底稿与隐私数据 =====
     if context.resume_library_mode:
@@ -233,24 +254,74 @@ async def resolve_context(payload: Any) -> SkillRewriteContext:
         context.raw_structured = raw_structured
         context.original_resume_override = json.dumps(src_dict, ensure_ascii=False)
     else:
-        # 岗位模式：只读一次启用简历，同时作为大模型输入与对账基线
+        # 岗位模式优先使用持久化选择的改写基底；未配置时才回退到启用简历。
+        # 这与 Job Detail 的默认画布共用同一 rewrite_base_resume_id。
         raw_structured = ""
+        from app.automation.db import get_autopilot_config
+
         try:
-            raw_structured = await asyncio.to_thread(get_full_active_resume_from_feishu)
+            autopilot_config = await asyncio.to_thread(get_autopilot_config)
         except Exception as e:
-            logger.warning(f"读取启用简历结构化数据失败: {e}")
+            raise SkillRewriteEngineError(
+                f"读取改写基底配置失败: {e}", status_code=502
+            ) from e
+
+        rewrite_base_id = str(
+            (autopilot_config or {}).get("rewrite_base_resume_id") or ""
+        ).strip()
+        if rewrite_base_id:
+            base_record_id = extract_record_id(rewrite_base_id)
+            if not base_record_id.startswith("rec"):
+                raise SkillRewriteValidationError(
+                    "已选的改写基底简历记录无效，请重新选择", status_code=400
+                )
+            context.source_resume_record_id = base_record_id
+            try:
+                base_record = await feishu_client.get_record(
+                    settings.FEISHU_TABLE_ID_RESUMES, base_record_id
+                )
+            except Exception as e:
+                raise SkillRewriteEngineError(
+                    f"读取已选的改写基底简历失败: {e}", status_code=502
+                ) from e
+            if not base_record:
+                raise SkillRewriteValidationError(
+                    "已选的改写基底简历不存在，请重新选择", status_code=404
+                )
+            raw_structured = _safe_extract_text(
+                base_record.get("fields", {}).get("结构化数据", "")
+            )
+            if not raw_structured.strip():
+                raise SkillRewriteValidationError(
+                    "已选的改写基底简历没有结构化数据", status_code=400
+                )
+            logger.info(
+                "🧾 [SkillRewrite.resolve_context] 岗位改写使用配置的基底简历: record_id=%s",
+                base_record_id,
+            )
+        else:
+            try:
+                raw_structured = await asyncio.to_thread(get_full_active_resume_from_feishu)
+            except Exception as e:
+                logger.warning(f"读取启用简历结构化数据失败: {e}")
 
         if raw_structured.strip():
             try:
                 src_dict = json.loads(raw_structured)
             except Exception:
                 src_dict = None
+            if rewrite_base_id and not isinstance(src_dict, dict):
+                raise SkillRewriteValidationError(
+                    "已选的改写基底简历结构化数据不是合法 JSON", status_code=400
+                )
             if isinstance(src_dict, dict):
                 personal_info = src_dict.pop("personalInfo", {}) or {}
                 context.personal_info = personal_info if isinstance(personal_info, dict) else {}
                 context.src_struct = src_dict
                 context.raw_structured = raw_structured
                 context.original_resume_override = json.dumps(src_dict, ensure_ascii=False)
+                if rewrite_base_id and context.skill_id in ("", "default", "resume_rewrite", "general"):
+                    context.module_ids = base_module_ids(src_dict)
             else:
                 context.original_resume_override = raw_structured.strip()
         else:
@@ -289,6 +360,7 @@ async def execute_rewrite(
         job_record_id=context.target_job_id,
         contract=context.contract,
         on_event=on_event,
+        **({"module_ids": context.module_ids} if context.module_ids else {}),
     )
 
     if not result.markdown or result.markdown.lstrip().startswith("❌"):
@@ -374,8 +446,27 @@ async def finalize(
                 "message": "🧩 大模型定稿出炉，正在解析为结构化 JSON…（网关繁忙时此步可能需要数分钟，任务在后台不会中断）",
             })
         try:
-            parsed_json = await asyncio.to_thread(parse_markdown_to_json, result.markdown)
-            parsed_json = preserve_resume_module_order(parsed_json, context.src_struct)
+            if context.module_ids and context.src_struct is not None:
+                sections = split_keyed_resume(result.markdown, context.module_ids)
+                parsed_json = await asyncio.to_thread(
+                    parse_markdown_to_json,
+                    result.markdown,
+                    module_sections={key: body for key, (_, body) in sections.items()},
+                )
+                parsed_json = build_resume_from_base(context.src_struct, parsed_json, context.module_ids)
+                titles = parsed_json["moduleTitles"]
+                result = replace(
+                    result,
+                    markdown="\n\n".join(
+                        f"## {titles.get(key) or sections[key][0]}\n{sections[key][1]}".rstrip()
+                        for key in context.module_ids
+                    ),
+                )
+            else:
+                parsed_json = await asyncio.to_thread(parse_markdown_to_json, result.markdown)
+                parsed_json = preserve_resume_module_order(parsed_json, context.src_struct)
+        except ValueError as e:
+            raise SkillRewriteGuardError(str(e)) from e
         except Exception as e:
             raise SkillRewriteEngineError(f"解析 Markdown 为 JSON 失败: {e}", status_code=502)
 
@@ -462,13 +553,64 @@ async def finalize(
             )
         follow_status = None
     else:
+        if on_event:
+            on_event("thinking", {
+                "stage": "materials",
+                "message": "🖨️ 正在生成批准所需的专属简历附件…",
+            })
+
+        from app.automation.materials import (
+            _render_custom_resume_materials,
+            get_configured_material_skin,
+        )
+        from app.core.utils import sanitize_filename
+
+        material_base = "_".join(
+            part for part in (context.company_name, context.job_name) if part
+        )
+        material_name = sanitize_filename(material_base, "专属定制简历")
+        need_image = "boss" in context.platform.lower()
+        try:
+            materials = await _render_custom_resume_materials(
+                parsed_json,
+                f"{material_name}.pdf",
+                skin=get_configured_material_skin(),
+                need_image=need_image,
+                record_id=context.source_resume_record_id,
+            )
+        except Exception as e:
+            logger.exception("岗位简历改写后生成投递附件失败")
+            raise SkillRewritePersistenceError(
+                "简历改写已完成，但未能生成批准所需的 PDF/图片简历附件；岗位记录未更新，请重试",
+                status_code=502,
+            ) from e
+
+        if not materials or not materials.get("pdf_token") or (
+            need_image and not materials.get("img_token")
+        ):
+            raise SkillRewritePersistenceError(
+                "简历改写已完成，但未能生成批准所需的 PDF/图片简历附件；岗位记录未更新，请重试",
+                status_code=502,
+            )
+
+        job_fields = {
+            "AI改写JSON": ai_rewrite_json_str,
+            "跟进状态": "简历人工复核",
+            "PDF备份": [{
+                "file_token": materials["pdf_token"],
+                "name": f"{material_name}.pdf",
+            }],
+        }
+        if materials.get("img_token"):
+            job_fields["图片保存"] = [{
+                "file_token": materials["img_token"],
+                "name": f"{material_name}-长图.jpg",
+            }]
+
         saved = await feishu_client.update_record(
             table_id=settings.FEISHU_TABLE_ID_JOBS,
             record_id=context.clean_id,
-            fields={
-                "AI改写JSON": ai_rewrite_json_str,
-                "跟进状态": "简历人工复核",
-            },
+            fields=job_fields,
         )
         if not saved:
             raise SkillRewritePersistenceError(

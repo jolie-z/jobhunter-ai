@@ -89,6 +89,7 @@ def process_resume_rewrite_detailed(
     job_record_id: str = "default_job",
     contract: Optional[dict] = None,
     on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    module_ids: tuple[str, ...] = (),
 ) -> RewriteResult:
     """执行改写并返回完整结果（markdown/usage/artifacts/partial/engine）。
 
@@ -195,6 +196,7 @@ def process_resume_rewrite_detailed(
                 skill_id=skill_id,
                 include_diagnosis=include_diagnosis,
                 on_event=on_event,
+                **({"module_ids": module_ids} if module_ids else {}),
             )
             if markdown and not markdown.lstrip().startswith("❌"):
                 break
