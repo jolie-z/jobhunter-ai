@@ -18,8 +18,10 @@ from ai_agents.ai_evaluator import (
     warmup_eval_cache,
 )
 from ai_agents.ai_scorer import deep_evaluate_resume, warmup_deep_eval_cache
-from ai_agents.engine_facade import process_greeting_generation, process_resume_rewrite
-from ai_agents.markdown_to_json import convert_and_stitch_resume
+from ai_agents.engine_facade import (
+    process_greeting_generation,
+    process_resume_rewrite_detailed,
+)
 from ai_agents.skill_rewrite import warmup_rewrite_cache
 from app.automation.services.reject_sync_service import sync_eval_reject_to_raw
 from app.core.feishu_utils import extract_feishu_text, grade_meets_threshold
@@ -456,13 +458,20 @@ async def run_wave_evaluation_pipeline(
                 except Exception:
                     pass
 
-            (md_resume, rewrite_usage), (greeting, greeting_usage) = await asyncio.gather(
+            rewrite_output, (greeting, greeting_usage) = await asyncio.gather(
                 asyncio.to_thread(
-                    process_resume_rewrite, full_jd, deep_res, job_title, "skill", resume_text,
+                    process_resume_rewrite_detailed,
+                    full_jd,
+                    deep_res,
+                    job_title,
+                    "skill",
+                    resume_text,
                     on_event=_rewrite_event_bridge,
                 ),
                 asyncio.to_thread(process_greeting_generation, full_jd, deep_res, resume_text, job_title),
             )
+            md_resume = rewrite_output.markdown
+            rewrite_usage = rewrite_output.usage
 
             # ❌ 错误串闸门（2026-11-01 线上输出截断复盘）：截断自动重试已统一收敛在
             # engine_facade（全链路唯一重试点）；走到这里仍是 ❌/空 = 重试耗尽，
@@ -472,7 +481,11 @@ async def run_wave_evaluation_pipeline(
             cost_s = time.time() - start_t
             greeting_ok = is_valid_greeting(greeting)
             _resume_ok = _resume_output_ok(md_resume)
-            if not _resume_ok or not greeting_ok:
+            if (
+                not _resume_ok
+                or rewrite_output.structured_resume is None
+                or not greeting_ok
+            ):
                 reason = build_rewrite_failure_reason(md_resume, greeting, _resume_ok, greeting_ok)
                 try:
                     record_delivery_failure(
@@ -488,9 +501,10 @@ async def run_wave_evaluation_pipeline(
                 raise RuntimeError(f"AI 改写简历失败: {reason}")
 
             fields_to_update = {
-                "打招呼语": greeting, "AI改写JSON": convert_and_stitch_resume(
-                    md_resume,
-                    source_resume=resume_text,
+                "打招呼语": greeting,
+                "AI改写JSON": json.dumps(
+                    rewrite_output.structured_resume,
+                    ensure_ascii=False,
                 ),
                 "跟进状态": STATUS_MANUAL_REVIEW,
             }

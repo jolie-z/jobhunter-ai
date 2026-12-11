@@ -9,7 +9,7 @@ from typing import Any
 import common.config as _ccfg
 from ai_agents.ai_evaluator import evaluate_single_job
 from ai_agents.ai_scorer import deep_evaluate_resume
-from ai_agents.engine_facade import process_resume_rewrite
+from ai_agents.engine_facade import process_resume_rewrite_detailed
 
 # 🌟 修复 2：从底层 utils 导入文本提取工具
 from app.core.feishu_utils import extract_feishu_text, is_custom_record
@@ -26,6 +26,7 @@ from app.services.feishu_service import (
     get_active_resume_from_feishu,
     get_job_record_from_feishu,
     get_mass_apply_resume_record_id,
+    get_resume_text_by_id,
     get_my_preferences,  # 新增导入偏好获取函数
     update_feishu_record,
 )
@@ -191,11 +192,12 @@ async def _handle_rewrite(job_id: str, record_id: str, job_name: str, jd_text: s
     }
 
     try:
-        md_resume, rewrite_usage = await asyncio.to_thread(
-            process_resume_rewrite,
+        rewrite_output = await asyncio.to_thread(
+            process_resume_rewrite_detailed,
             jd_text,
             diagnosis_dict,
-            job_name
+            job_name,
+            original_resume_override=resume_text,
         )
     except ValueError as ve:
         # B5：AI 返回格式异常同样按岗位失败抛出，不能 return None 让主循环虚报 success
@@ -216,7 +218,13 @@ async def _handle_rewrite(job_id: str, record_id: str, job_name: str, jd_text: s
     # ❌ 前缀错误串闸（2026-11-01 线上输出截断复盘，与 workflow/wave_pipeline 同款）：
     # 截断等失败返回非空 ❌ 串，仅判空会放行残缺内容写回飞书。截断重试已在
     # engine_facade 统一收敛，走到这里仍是 ❌ = 重试耗尽，按岗位失败显式抛出
-    if not md_resume or md_resume.lstrip().startswith("❌"):
+    md_resume = rewrite_output.markdown
+    rewrite_usage = rewrite_output.usage
+    if (
+        not md_resume
+        or md_resume.lstrip().startswith("❌")
+        or rewrite_output.structured_resume is None
+    ):
         await send_sse_msg(queue, "error", ERR_AI_FORMAT, job_id=job_id)
         # 外审 R2-P1（A4）：同上——截断/空输出失败先入台账再抛出
         try:
@@ -265,10 +273,9 @@ async def _handle_rewrite(job_id: str, record_id: str, job_name: str, jd_text: s
             usage={"prompt": rw_pt, "completion": rw_ct, "total": rw_tt}
         )
 
-        from ai_agents.markdown_to_json import convert_and_stitch_resume
-        stitched_json_str = convert_and_stitch_resume(
-            md_resume,
-            source_resume=resume_text,
+        stitched_json_str = json.dumps(
+            rewrite_output.structured_resume,
+            ensure_ascii=False,
         )
 
         fields_to_update = {
@@ -606,7 +613,19 @@ async def _handle_approve(record_id: str, platform: str, fields: dict, queue: as
         if is_custom:
             try:
                 struct_data = json.loads(raw_custom_json)
-                materials_res = await _render_custom_resume_materials(struct_data, pdf_name)
+                from app.automation.db import get_autopilot_config
+
+                rewrite_base_id = str(
+                    (await asyncio.to_thread(get_autopilot_config) or {}).get(
+                        "rewrite_base_resume_id"
+                    )
+                    or ""
+                ).strip()
+                materials_res = await _render_custom_resume_materials(
+                    struct_data,
+                    pdf_name,
+                    record_id=extract_record_id(rewrite_base_id),
+                )
             except Exception as e:
                 logger.warning(f"解析定制简历 JSON 异常: {e}")
 
@@ -860,8 +879,25 @@ async def _run_batch_ai_task_body(
             else:
                 await send_sse_msg(queue, "info", "☁️ 正在从飞书配置中心读取【启用】状态的简历...")
                 resume_text = await asyncio.to_thread(get_active_resume_from_feishu)
+
+                from app.automation.db import get_autopilot_config
+
+                rewrite_base_id = str(
+                    (get_autopilot_config() or {}).get("rewrite_base_resume_id") or ""
+                ).strip()
+                if rewrite_base_id:
+                    configured_base = await asyncio.to_thread(
+                        get_resume_text_by_id, rewrite_base_id
+                    )
+                    if not configured_base:
+                        raise ValueError("设置中的简历改写底稿读取失败，已停止本批任务")
+                    resume_text = configured_base
+                    await send_sse_msg(
+                        queue, "info",
+                        "🧾 已使用设置中选定的简历改写底稿处理本批岗位",
+                    )
                 if not resume_text:
-                    raise ValueError("未在飞书【我的简历库】中找到处于[启用]状态的简历！请前往控制台添加。")
+                    raise ValueError("未找到可用的简历改写底稿或【启用】简历，请前往简历库配置")
 
                 await send_sse_msg(queue, "info", f"✓ 简历文本已加载，共 {len(resume_text)} 字符")
                 await send_sse_msg(queue, "info", "⚙️ 正在加载求职偏好与底线配置...")

@@ -308,12 +308,19 @@ async def test_rewrite_error_string_early_exit_records_ledger(monkeypatch):
     改写失败不进「执行失败」Tab）"""
     from app.services.delivery_ledger import STEP_RESUME_GREETING
     from app.tasks import executor as ex
+    from ai_agents.engine_facade import RewriteResult
 
     recorded = []
     monkeypatch.setattr(ex, "record_delivery_failure",
                         lambda *a, **k: recorded.append({"args": a, "kwargs": k}))
-    monkeypatch.setattr(ex, "process_resume_rewrite",
-                        lambda *a, **k: ("❌ 简历定制失败：重试耗尽", {}))
+    monkeypatch.setattr(
+        ex,
+        "process_resume_rewrite_detailed",
+        lambda *a, **k: RewriteResult(
+            markdown="❌ 简历定制失败：重试耗尽",
+            error_reason="重试耗尽",
+        ),
+    )
 
     queue = asyncio.Queue()
     with pytest.raises(RuntimeError, match="AI 改写简历失败"):
@@ -338,7 +345,7 @@ async def test_rewrite_format_error_early_exit_records_ledger(monkeypatch):
     def _boom(*a, **k):
         raise ValueError("JSON 解析失败")
 
-    monkeypatch.setattr(ex, "process_resume_rewrite", _boom)
+    monkeypatch.setattr(ex, "process_resume_rewrite_detailed", _boom)
 
     queue = asyncio.Queue()
     with pytest.raises(RuntimeError, match="AI 返回格式异常"):

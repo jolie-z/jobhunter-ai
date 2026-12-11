@@ -686,13 +686,25 @@ async def auto_heal_and_approve(req: AutoHealRequest):
             existing_pdf_name.startswith(("我的简历", "通用简历", "海投简历", "e2e_base")) or
             not existing_pdf_name.startswith((expected_pdf_prefix, expected_clean_prefix))
         )
+        try:
+            rewrite_base_resume_id = feishu_service.extract_record_id(
+                str(_get_autopilot_config().get("rewrite_base_resume_id") or "")
+            )
+        except Exception:
+            rewrite_base_resume_id = ""
 
         async def _call_render_custom(data: dict, name: str, need_img: bool):
             # 物料模板与 rewrite_node 同源（公共读取口统一兜底+告警）：补渲染的定制简历跟随改写规则面板的模板选择
             from app.automation.materials import get_configured_material_skin
             skin = get_configured_material_skin()
             try:
-                return await _render_custom_resume_materials(data, name, skin=skin, need_image=need_img)
+                return await _render_custom_resume_materials(
+                    data,
+                    name,
+                    skin=skin,
+                    need_image=need_img,
+                    record_id=rewrite_base_resume_id,
+                )
             except TypeError:
                 return await _render_custom_resume_materials(data, name)
 

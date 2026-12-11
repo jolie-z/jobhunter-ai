@@ -117,6 +117,7 @@ async def test_start_pipeline_probe_ok_launches_and_keeps_running(_no_background
 @pytest.mark.asyncio
 async def test_wave3_invalid_greeting_records_failure_ledger():
     """打招呼语为 ❌ 错误文本：与简历闸门同等强度判失败，且登记当日台账（step=STEP_RESUME_GREETING）"""
+    from ai_agents.engine_facade import RewriteResult
     from app.tasks import wave_pipeline as wp
 
     job_ids = ["boss-greet1"]
@@ -143,10 +144,21 @@ async def test_wave3_invalid_greeting_records_failure_ledger():
     with patch("app.tasks.wave_pipeline.research_company_serper", AsyncMock(return_value="")), \
          patch("app.tasks.wave_pipeline.evaluate_single_job", return_value=mock_res), \
          patch("app.tasks.wave_pipeline.deep_evaluate_resume", return_value=({"dream_picture": "画像"}, {})), \
-         patch("app.tasks.wave_pipeline.process_resume_rewrite", MagicMock(return_value=("# 正常简历", {}))), \
+         patch(
+             "app.tasks.wave_pipeline.process_resume_rewrite_detailed",
+             MagicMock(return_value=RewriteResult(
+                 markdown="# 正常简历",
+                 structured_resume={
+                     "personalInfo": {},
+                     "moduleOrder": ["summary"],
+                     "moduleTitles": {"summary": "个人总结"},
+                     "summary": "正常简历",
+                     "customModules": {},
+                 },
+             )),
+         ), \
          patch("app.tasks.wave_pipeline.process_greeting_generation", MagicMock(return_value=("❌ AI 服务未配置 (api_key)", {}))), \
          patch("app.tasks.wave_pipeline.record_delivery_failure", side_effect=fake_ledger), \
-         patch("app.tasks.wave_pipeline.convert_and_stitch_resume", return_value="{}") as mock_stitch, \
          patch("app.tasks.wave_pipeline.update_feishu_record", return_value=True) as mock_write:
 
         success, failed, _ = await wp.run_wave_evaluation_pipeline(
@@ -160,7 +172,6 @@ async def test_wave3_invalid_greeting_records_failure_ledger():
     assert ledger_calls[0]["step"] == wp.STEP_RESUME_GREETING
     assert "打招呼语: ❌" in ledger_calls[0]["error"]
     # 错误文本绝不写回飞书
-    mock_stitch.assert_not_called()
     for call in mock_write.call_args_list:
         fields = call.args[1] if call.args else {}
         assert "打招呼语" not in fields

@@ -34,7 +34,11 @@ from app.core.feishu_utils import (
     grade_meets_threshold,
 )
 from app.core.llm_client import get_openai_client
-from app.services.feishu_service import get_new_leads_from_feishu, update_feishu_record
+from app.services.feishu_service import (
+    get_new_leads_from_feishu,
+    get_resume_text_by_id,
+    update_feishu_record,
+)
 from job_processor.structural_filter import StructuralFilterEngine
 
 # 🌟 引入外部搜索函数
@@ -43,7 +47,10 @@ from .ai_scorer import deep_evaluate_resume, get_user_preferences
 from .company_intel import (
     fetch_company_intel,  # 公司情报统一入口：博查主引擎 + Serper/Tavily 降级
 )
-from .engine_facade import process_greeting_generation, process_resume_rewrite
+from .engine_facade import (
+    process_greeting_generation,
+    process_resume_rewrite_detailed,
+)
 
 # 🌟 配置统一走 settings 动态读取：sync_settings_to_runtime() 会原地更新 settings 单例，
 # 配置页保存后即时生效；不再在模块级冻结快照（旧快照会让 UI 配置永远读不到）
@@ -643,25 +650,44 @@ def evaluate_single_job(job_data, resume_text, company_intel: str = "", preferen
                 print(f"[{job_title}] -> 开始通过 Engine Facade 进行 {current_mode.upper()} 模式简历定制改写...")
                 _report_progress(3, 4, "高分轨·简历定制", "✍️ [3/4] 正在定制改写简历...", phase="rewrite_start", grade=grade, score=ai_total)
 
-                rewrite_result, rewrite_usage = process_resume_rewrite(
+                rewrite_output = process_resume_rewrite_detailed(
                     jd_text=full_jd_info, 
                     diagnosis_dict=deep_result, 
                     job_name=job_title, 
-                    rewrite_mode=current_mode
+                    rewrite_mode="skill",
+                    original_resume_override=resume_text,
                 )
+                rewrite_result = rewrite_output.markdown
+                rewrite_usage = rewrite_output.usage
                 total_usage["prompt_tokens"] += rewrite_usage.get("prompt_tokens", 0)
                 total_usage["completion_tokens"] += rewrite_usage.get("completion_tokens", 0)
                 total_usage["total_tokens"] += rewrite_usage.get("total_tokens", 0)
                 total_usage["cached_tokens"] += rewrite_usage.get("cached_tokens", 0)
-                from ai_agents.markdown_to_json import convert_and_stitch_resume
                 # ❌ 前缀错误串闸（2026-11-01 线上输出截断复盘，与 workflow/wave_pipeline 同款）：
                 # 截断等失败返回非空 ❌ 串，绝不能转成空壳 JSON 写回飞书。截断重试已在
                 # engine_facade 统一收敛，走到这里仍是 ❌ = 重试耗尽，跳过写回保留原状态
-                if rewrite_result and not rewrite_result.lstrip().startswith("❌"):
-                    update_data["AI改写JSON"] = convert_and_stitch_resume(
-                        rewrite_result,
-                        source_resume=resume_text,
-                    )
+                if rewrite_output.structured_resume is None:
+                    from app.core.feishu_utils import FOLLOW_STATUS_EVAL_FAILED
+
+                    rewrite_error = rewrite_output.error_reason or rewrite_result or "模块 JSON 为空"
+                    print(f"❌ [AI Evaluator] {job_title} 模块 JSON 生成失败，停止岗位写回: {rewrite_error}")
+                    failed_update = dict(update_data)
+                    failed_update["跟进状态"] = FOLLOW_STATUS_EVAL_FAILED
+                    failed_update["AI评估详情"] = f"简历改写失败，未写回：{rewrite_error[:180]}"
+                    return {
+                        "success": False,
+                        "record_id": record_id,
+                        "update_data": failed_update,
+                        "ai_score": ai_total,
+                        "grade": grade,
+                        "status": FOLLOW_STATUS_EVAL_FAILED,
+                        "usage": total_usage,
+                        "error": rewrite_error,
+                    }
+                update_data["AI改写JSON"] = json.dumps(
+                    rewrite_output.structured_resume,
+                    ensure_ascii=False,
+                )
 
                 from app.core.utils import is_greeting_supported_platform
                 target_platform = platform or job_data.get("platform", "未知渠道")
@@ -731,8 +757,24 @@ def run_smart_evaluation(target_records=None, task_mode="auto"):
     }
 
     resume_text = load_resume()
+    try:
+        from app.automation.db import get_autopilot_config
+
+        rewrite_base_id = str(
+            (get_autopilot_config() or {}).get("rewrite_base_resume_id") or ""
+        ).strip()
+        if rewrite_base_id:
+            configured_base = get_resume_text_by_id(rewrite_base_id)
+            if not configured_base:
+                print("❌ 设置中的简历改写底稿读取失败，评估任务终止")
+                return stats
+            resume_text = configured_base
+            print("🧾 本批评估与简历改写使用设置中选定的底稿")
+    except Exception as exc:
+        print(f"❌ 读取简历改写底稿配置失败，评估任务终止: {exc}")
+        return stats
     if not resume_text:
-        print("❌ 无法读取云端简历，评估任务终止")
+        print("❌ 无法读取简历改写底稿或云端启用简历，评估任务终止")
         return stats
 
     # 🌟 一次性拉取飞书偏好底线，全批次共享（避免 N 次飞书往返）
@@ -834,12 +876,14 @@ def run_smart_evaluation(target_records=None, task_mode="auto"):
             current_mode = "multi" if "multi" in task_mode else "skill"
             print(f"[{job_title}] -> 开始通过 Engine Facade 进行 {current_mode.upper()} 模式简历定制改写...")
 
-            rewrite_res, _ = process_resume_rewrite(
+            rewrite_output = process_resume_rewrite_detailed(
                 jd_text=full_jd_info,
                 diagnosis_dict=deep_result,
                 job_name=job_title,
-                rewrite_mode=current_mode
+                rewrite_mode="skill",
+                original_resume_override=resume_text,
             )
+            rewrite_res = rewrite_output.markdown
 
             # ❌ 前缀错误串闸（2026-11-01 线上输出截断复盘，与 workflow/wave_pipeline 同款）：
             # 截断重试已在 engine_facade 统一收敛，走到这里仍是 ❌/空 = 重试耗尽。
@@ -865,12 +909,22 @@ def run_smart_evaluation(target_records=None, task_mode="auto"):
             else:
                 greeting_val = ""
 
-            # 如果大模型返回的是字典，必须用 dumps 转为带双引号的合法 JSON，否则转为纯字符串
-            final_rewrite = json.dumps(rewrite_res, ensure_ascii=False) if isinstance(rewrite_res, dict) else str(rewrite_res)
-            from ai_agents.markdown_to_json import convert_and_stitch_resume
-            stitched_json_str = convert_and_stitch_resume(
-                rewrite_res,
-                source_resume=resume_text,
+            if rewrite_output.structured_resume is None:
+                rewrite_err = rewrite_output.error_reason or "改写结果缺少模块 JSON"
+                print(f"❌ [强制改写模式] {job_data.get('company', '未知')} - {job_title} 未获得模块 JSON，跳过写回: {rewrite_err}")
+                fail_count += 1
+                stats["details"].append({
+                    "company": job_data.get("company", "未知"),
+                    "title": job_title,
+                    "error": rewrite_err,
+                    "status": "简历模块 JSON 生成失败",
+                })
+                if idx < len(leads) - 1:
+                    time.sleep(random.randint(3, 8))
+                continue
+            stitched_json_str = json.dumps(
+                rewrite_output.structured_resume,
+                ensure_ascii=False,
             )
 
             # 直接组装回写数据

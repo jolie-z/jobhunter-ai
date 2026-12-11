@@ -404,6 +404,18 @@ async def _run_resume_cleaning_worker(task_id: str):
                 config = get_autopilot_config()
                 resume_text = await asyncio.to_thread(get_active_resume_from_feishu)
                 preferences_text = await asyncio.to_thread(get_my_preferences)
+                rewrite_base_id = str(
+                    (config or {}).get("rewrite_base_resume_id") or ""
+                ).strip()
+                if rewrite_base_id:
+                    base_text = await asyncio.to_thread(
+                        get_resume_text_by_id, rewrite_base_id
+                    )
+                    if not base_text:
+                        raise RuntimeError(
+                            "设置中的简历改写底稿读取失败，无法继续任务"
+                        )
+                    resume_text = base_text
                 # 🌟 key 兼容读（第一批 P1-4）——判定收敛在模块级 resolve_mass_resume_id（可单测）
                 mass_resume_id = resolve_mass_resume_id(config)
                 mass_resume_text = ""
@@ -419,7 +431,10 @@ async def _run_resume_cleaning_worker(task_id: str):
                     # A/B 照旧挂精投审批断点等老板细审
                     graph_results = await _run_jobs_through_graph(
                         graph_jobs[:batch_limit], resume_text, preferences_text, task_id,
-                        mass_resume_text, stop_at_review=False)
+                        mass_resume_text,
+                        stop_at_review=False,
+                        rewrite_base_resume_id=rewrite_base_id,
+                    )
                 finally:
                     await pb.emit_stage(task_id, "evaluating", "done")
                 await pb.emit_log(

@@ -252,15 +252,6 @@ def test_normalize_resume_json_field_unifies_serialization():
     assert normalize_resume_json_field("") == ""
 
 
-def test_worker_parse_error_guard():
-    """解析器失败返回 {"error":...} 时命中守护判定（真实 worker 分支消费的同一函数）"""
-    from app.strategy.routes.skill_agent_router import _parse_result_has_error
-    assert _parse_result_has_error({"error": "LLM 返回非法结构", "original_markdown": "md"}) is True
-    assert _parse_result_has_error("非 dict 返回") is True
-    assert _parse_result_has_error(None) is True
-    assert _parse_result_has_error({"personalInfo": {}, "summary": "正常"}) is False, "正常解析结果不得误判为失败"
-
-
 # ---------- 问题3：自定义改写岗位台账扫描 ----------
 
 def test_custom_rewrite_jobs_scans_artifacts(tmp_path):

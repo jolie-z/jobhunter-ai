@@ -178,13 +178,19 @@ def test_deep_eval_node_only_writes_valid_fields(monkeypatch):
 
 def test_rewrite_node_consumes_deep_diagnosis_without_rerunning_deep_eval(monkeypatch):
     """改写/话术只消费深评结果，绝不重复深评。"""
+    from ai_agents.engine_facade import RewriteResult
+
     deep = {"dream_picture": "画像", "strong_fit_assessment": "匹配点"}
     captured = {}
 
     def fake_rewrite(**kwargs):
         captured["rewrite_diagnosis"] = kwargs["diagnosis_dict"]
         captured["rewrite_jd"] = kwargs["jd_text"]
-        return "# 定制简历", {}
+        return RewriteResult(
+            markdown="# 定制简历",
+            result_kind="markdown",
+            has_resume_output=False,
+        )
 
     def fake_greeting(_jd_text, diagnosis_dict, _resume_text, _job_name=""):
         captured["greeting_diagnosis"] = diagnosis_dict
@@ -195,11 +201,12 @@ def test_rewrite_node_consumes_deep_diagnosis_without_rerunning_deep_eval(monkey
 
     tool = _FeishuTool()
     monkeypatch.setattr(workflow, "deep_evaluate_resume", bomb_deep)
-    monkeypatch.setattr(workflow, "process_resume_rewrite", fake_rewrite)
+    monkeypatch.setattr(
+        "ai_agents.engine_facade.process_resume_rewrite_detailed", fake_rewrite
+    )
     monkeypatch.setattr(workflow, "process_greeting_generation", fake_greeting)
     monkeypatch.setattr(workflow, "get_autopilot_config", lambda: {"rewrite_skill_id": "custom_skill"})
     monkeypatch.setattr(workflow, "update_feishu_status", tool)
-    monkeypatch.setattr("ai_agents.markdown_to_json.parse_markdown_to_json", lambda md: {})
 
     state = _base_state(deep_diagnosis=deep)
     result = asyncio.run(workflow.rewrite_node(state))
@@ -213,22 +220,29 @@ def test_rewrite_node_consumes_deep_diagnosis_without_rerunning_deep_eval(monkey
 
 def test_rewrite_node_old_checkpoint_falls_back_without_deep_eval(monkeypatch):
     """旧 checkpoint 没有 deep_diagnosis：回退初评数据，仍不得补跑深评。"""
+    from ai_agents.engine_facade import RewriteResult
+
     captured = {}
 
     def fake_rewrite(**kwargs):
         captured["diagnosis"] = kwargs["diagnosis_dict"]
-        return "# 旧检查点简历", {}
+        return RewriteResult(
+            markdown="# 旧检查点简历",
+            result_kind="markdown",
+            has_resume_output=False,
+        )
 
     def bomb_deep(*_args, **_kwargs):
         raise AssertionError("旧 checkpoint 兼容路径也不得补跑深评")
 
     tool = _FeishuTool()
     monkeypatch.setattr(workflow, "deep_evaluate_resume", bomb_deep)
-    monkeypatch.setattr(workflow, "process_resume_rewrite", fake_rewrite)
+    monkeypatch.setattr(
+        "ai_agents.engine_facade.process_resume_rewrite_detailed", fake_rewrite
+    )
     monkeypatch.setattr(workflow, "process_greeting_generation", lambda *a, **k: ("您好", {}))
     monkeypatch.setattr(workflow, "get_autopilot_config", lambda: {"rewrite_skill_id": "custom_skill"})
     monkeypatch.setattr(workflow, "update_feishu_status", tool)
-    monkeypatch.setattr("ai_agents.markdown_to_json.parse_markdown_to_json", lambda md: {})
 
     asyncio.run(workflow.rewrite_node(_base_state()))
 

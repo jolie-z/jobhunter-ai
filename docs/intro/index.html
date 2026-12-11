@@ -676,7 +676,8 @@
 uv sync
 cp .env.example .env   <span class="c"># 按需配置飞书与 LLM 密钥</span>
 playwright install chromium
-uvicorn app.main:app --reload
+<span class="c"># Windows 下为保证 Playwright PDF 渲染可启动，请不要加 --reload</span>
+uvicorn app.main:app
 <span class="p"># → http://localhost:8000 (API 就绪)</span></pre>
         </div>
       </div>

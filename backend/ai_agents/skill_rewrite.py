@@ -199,6 +199,7 @@ def run_skill_based_rewrite(
     include_diagnosis: bool = True,
     on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     module_ids: tuple[str, ...] = (),
+    module_protocol_feedback: str = "",
 ) -> Tuple[str, Dict]:
     """官方单文件剧本（非多文件技能包）的标准 Prompt 重构引擎。
 
@@ -239,9 +240,18 @@ def run_skill_based_rewrite(
             return f"❌ 找不到简历重构策略文件: {skill_file_path}", {}
 
     if module_ids:
-        from .resume_rewrite_layout import keyed_heading_instructions, split_keyed_resume
+        from .resume_rewrite_layout import (
+            module_output_instructions,
+            parse_base_resume,
+        )
 
-        system_prompt = f"{system_prompt.rstrip()}\n\n{keyed_heading_instructions(module_ids)}"
+        base_resume = parse_base_resume(original_resume)
+        if not base_resume:
+            return "❌ 简历定制失败：底稿不是可用的结构化简历，无法按模块 ID 输出。", {}
+        system_prompt = (
+            f"{system_prompt.rstrip()}\n\n"
+            f"{module_output_instructions(base_resume, module_ids)}"
+        )
 
     final_system_prompt, user_prompt = assemble_adaptive_prompt(
         system_prompt=system_prompt,
@@ -250,6 +260,12 @@ def run_skill_based_rewrite(
         diagnosis_dict=diagnosis_dict,
         include_diagnosis=include_diagnosis
     )
+    if module_protocol_feedback:
+        user_prompt = (
+            f"{user_prompt}\n\n【上一次模块 JSON 响应未通过轻量检查】\n"
+            f"{module_protocol_feedback[:12000]}\n"
+            "请结合整份底稿重新检查并修正 JSON，只返回符合协议的完整结果。"
+        )
 
     logger.info(f"🧩 [白盒化追踪] System Prompt 组装完成 (长度: {len(final_system_prompt)} 字符), User Prompt (长度: {len(user_prompt)} 字符)")
     print(f"\n🧩 [白盒化追踪] 装配完成: System Prompt ({len(final_system_prompt)} chars) + User Context ({len(user_prompt)} chars)")
@@ -284,6 +300,10 @@ def run_skill_based_rewrite(
                 # 拦腰截断，残缺内容一路写回飞书清空了项目经历/教育背景。提额至 32768
                 #（网关已验证接受），并叠加关思考双保险。
                 max_tokens=_REWRITE_MAX_TOKENS,
+                **(
+                    {"response_format": {"type": "json_object"}}
+                    if module_ids else {}
+                ),
                 **extra,
             )
 
@@ -370,12 +390,6 @@ def run_skill_based_rewrite(
         # ── 证据强度标签清理（确保输出简历无 [稳] [需补证] 尾缀） ──
         final_md = re.sub(r'\s*\[(?:稳|需补证|补证后可用)\]', '', final_md)
         confidence_summary = {"stable": 0, "need_evidence": 0, "after_evidence": 0}
-
-        if module_ids:
-            try:
-                split_keyed_resume(final_md, module_ids)
-            except ValueError as exc:
-                return f"❌ 简历定制失败：{exc}", _empty_usage
 
         usage = response.usage
         cached = 0

@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,14 +24,8 @@ from ai_agents.engine_facade import (
     RewriteResult,
     process_resume_rewrite_detailed,
 )
-from ai_agents.markdown_to_json import (
-    parse_markdown_to_json,
-    preserve_resume_module_order,
-)
 from ai_agents.resume_rewrite_layout import (
     base_module_ids,
-    build_resume_from_base,
-    split_keyed_resume,
 )
 from ai_agents.skills.skill_contract import get_skill_contract
 from ai_agents.skills.skill_dirs import (
@@ -48,9 +42,7 @@ from app.services.feishu_service import (
 from app.strategy.config_service import _safe_extract_text
 from app.strategy.skill_rewrite_guards import (
     _diagnosis_stage_message,
-    _guard_parsed_resume,
     _load_job_diagnosis,
-    _parse_result_has_error,
     _resolve_feishu_record_id_sync,
 )
 
@@ -131,9 +123,8 @@ class SkillRewriteOutcome:
     persisted: dict = field(default_factory=dict)
 
 
-# 基础辅助（诊断读取 / record_id 归一 / 写回对账闸）已拆到
-# app/strategy/skill_rewrite_guards.py；此处 import 即 re-export，
-# router 与旧测试的 `from skill_rewrite_service import _guard_parsed_resume` 保持不变。
+# 基础辅助（诊断读取 / record_id 归一）已拆到
+# app/strategy/skill_rewrite_guards.py；此处 import 即 re-export。
 
 # =====================================================================
 # 2. 三段式流水线
@@ -360,6 +351,7 @@ async def execute_rewrite(
         job_record_id=context.target_job_id,
         contract=context.contract,
         on_event=on_event,
+        personal_info_override=context.personal_info,
         **({"module_ids": context.module_ids} if context.module_ids else {}),
     )
 
@@ -443,46 +435,15 @@ async def finalize(
         if on_event:
             on_event("thinking", {
                 "stage": "parse",
-                "message": "🧩 大模型定稿出炉，正在解析为结构化 JSON…（网关繁忙时此步可能需要数分钟，任务在后台不会中断）",
+                "message": "🧩 模块 JSON 已按所选底稿组装完成…",
             })
-        try:
-            if context.module_ids and context.src_struct is not None:
-                sections = split_keyed_resume(result.markdown, context.module_ids)
-                parsed_json = await asyncio.to_thread(
-                    parse_markdown_to_json,
-                    result.markdown,
-                    module_sections={key: body for key, (_, body) in sections.items()},
-                )
-                parsed_json = build_resume_from_base(context.src_struct, parsed_json, context.module_ids)
-                titles = parsed_json["moduleTitles"]
-                result = replace(
-                    result,
-                    markdown="\n\n".join(
-                        f"## {titles.get(key) or sections[key][0]}\n{sections[key][1]}".rstrip()
-                        for key in context.module_ids
-                    ),
-                )
-            else:
-                parsed_json = await asyncio.to_thread(parse_markdown_to_json, result.markdown)
-                parsed_json = preserve_resume_module_order(parsed_json, context.src_struct)
-        except ValueError as e:
-            raise SkillRewriteGuardError(str(e)) from e
-        except Exception as e:
-            raise SkillRewriteEngineError(f"解析 Markdown 为 JSON 失败: {e}", status_code=502)
-
-        # 写回对账保底闸：解析失败标记与模块清零一律拒绝落盘
-        try:
-            _guard_parsed_resume(context.src_struct, parsed_json)
-        except ValueError as guard_err:
-            logger.error(f"[skill_pipeline] 写回前对账拦截: {guard_err}")
-            raise SkillRewriteGuardError(str(guard_err))
-        if _parse_result_has_error(parsed_json):
-            detail = (
-                str(parsed_json.get("error"))[:200]
-                if isinstance(parsed_json, dict)
-                else "解析器返回非 dict"
+        if not isinstance(result.structured_resume, dict):
+            raise SkillRewriteGuardError(
+                "简历改写没有返回符合所选底稿的模块 JSON，未写回飞书"
             )
-            raise SkillRewriteGuardError(f"改写稿解析为结构化 JSON 失败，未写回飞书：{detail}")
+        parsed_json = result.structured_resume
+        if context.src_struct is not None and not parsed_json.get("moduleOrder"):
+            raise SkillRewriteGuardError("改写结果缺少底稿模块顺序，未写回飞书")
 
     artifact_files, archive_error = await _archive_artifacts(context, result, on_event)
 
@@ -505,17 +466,16 @@ async def finalize(
         )
 
     # 合并隐私数据
-    if not context.personal_info:
-        context.personal_info = {
+    if isinstance(parsed_json.get("personalInfo"), dict) and parsed_json["personalInfo"]:
+        if context.personal_info:
+            parsed_json["personalInfo"].update(context.personal_info)
+    else:
+        parsed_json["personalInfo"] = context.personal_info or {
             "name": "未填写",
             "phone": "未填写",
             "email": "未填写",
             "location": "未填写",
         }
-    if not isinstance(parsed_json.get("personalInfo"), dict):
-        parsed_json["personalInfo"] = context.personal_info
-    else:
-        parsed_json["personalInfo"].update(context.personal_info)
 
     # 改写前备份旧结构化数据（简历库模式）
     if context.resume_library_mode:

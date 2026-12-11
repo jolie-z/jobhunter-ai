@@ -46,8 +46,9 @@ def _post_process_array(arr: list) -> list:
         
     return new_arr
 
+
 def parse_markdown_to_json(
-    markdown_content: str, *, module_sections: dict[str, str] | None = None
+    markdown_content: str,
 ) -> Dict[str, Any]:
     """
     轻量级后置解析器，将 Skill 生成的高质量 Markdown 原封不动地结构化为 ResumeDataV2 JSON。
@@ -124,18 +125,7 @@ def parse_markdown_to_json(
 - `personalInfo` 直接返回空对象 `{}` 即可，后续代码会自动合并。
 
 """
-    if module_sections is None:
-        prompt += f"\n以下是需要解析的 Markdown 内容：\n{markdown_content}\n"
-    else:
-        prompt += (
-            "\n以下输入是按模块 ID 分隔好的 JSON 对象。每个值只包含该 ID 的 Markdown 正文。"
-            "不要推断模块归属或根据内容迁移条目，必须按输入 ID 原样映射到输出。"
-            "summary、workExperience、personalProjects、education、additional 直接用同名字段；"
-            "其余 ID 放入 customModules 同名键，值是由 title、company、years、description 组成的条目数组。"
-            "没有条目标头的自定义模块用一个条目的 description 承载原正文。"
-            "moduleOrder 和 moduleTitles 由程序从底稿设置，此处可留空。"
-            f"\n{json.dumps(module_sections, ensure_ascii=False)}\n"
-        )
+    prompt += f"\n以下是需要解析的 Markdown 内容：\n{markdown_content}\n"
     
     try:
         # 结构化提取任务关闭推理思考（2026-10-23 工单：思考计入输出预算且对纯提取无增益）
@@ -199,78 +189,25 @@ def parse_markdown_to_json(
         return {"error": str(e), "original_markdown": markdown_content}
 
 
-def _coerce_resume_structure(source_resume: Any) -> dict | None:
-    """把底稿 JSON 文本或对象归一为字典；无效输入不影响改写结果。"""
-    if isinstance(source_resume, dict):
-        return source_resume
-    if not isinstance(source_resume, str) or not source_resume.strip():
-        return None
-    try:
-        parsed = json.loads(source_resume.lstrip("\ufeff"))
-    except (TypeError, json.JSONDecodeError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def preserve_resume_module_order(parsed_json: dict, source_resume: Any) -> dict:
-    """继承底稿的大模块顺序与原始标题，并把改写稿新增模块追加在末尾。"""
-    if not isinstance(parsed_json, dict) or parsed_json.get("error"):
-        return parsed_json
-
-    source = _coerce_resume_structure(source_resume)
-    source_order = source.get("moduleOrder") if source else None
-    if not isinstance(source_order, list) or not source_order:
-        return parsed_json
-
-    rewritten_order = parsed_json.get("moduleOrder")
-    if not isinstance(rewritten_order, list):
-        rewritten_order = []
-
-    ordered_modules = []
-    seen = set()
-    for key in [*source_order, *rewritten_order]:
-        if isinstance(key, str) and key and key not in seen:
-            ordered_modules.append(key)
-            seen.add(key)
-    custom_modules = parsed_json.get("customModules")
-    if isinstance(custom_modules, dict):
-        for key in custom_modules:
-            if isinstance(key, str) and key and key not in seen:
-                ordered_modules.append(key)
-                seen.add(key)
-
-    parsed_json["moduleOrder"] = ordered_modules
-
-    # AI 模板会把标准模块名归一成默认标题（例如“教育背景”），
-    # 这里以所选底稿中的 moduleTitles 为准，保留用户自己的原始分区名称。
-    source_titles = source.get("moduleTitles") if source else None
-    if isinstance(source_titles, dict):
-        rewritten_titles = parsed_json.get("moduleTitles")
-        if not isinstance(rewritten_titles, dict):
-            rewritten_titles = {}
-        else:
-            rewritten_titles = dict(rewritten_titles)
-        for key, title in source_titles.items():
-            if isinstance(key, str) and key and isinstance(title, str) and title.strip():
-                rewritten_titles[key] = title
-        parsed_json["moduleTitles"] = rewritten_titles
-
-    return parsed_json
-
-
 def convert_and_stitch_resume(md_resume: str, source_resume: Any = None) -> str:
     """
-    将 process_resume_rewrite 吐出的纯 Markdown 转换成完整的 JSON 结构，
-    并自动从飞书中拉取原版简历的 personalInfo 和 education 拼接进去。
-    `source_resume` 用于让改写 JSON 沿用本次改写实际使用的底稿模块顺序。
+    将普通 Markdown 转换成结构化简历，并为通用功能补齐个人信息和教育经历。
+    岗位简历改写不再调用此二次解析入口。
     """
     parsed_json = parse_markdown_to_json(md_resume)
-    source_layout = _coerce_resume_structure(source_resume)
+    source_layout = source_resume if isinstance(source_resume, dict) else None
+    if source_layout is None and isinstance(source_resume, str):
+        try:
+            loaded = json.loads(source_resume.lstrip("\ufeff"))
+            source_layout = loaded if isinstance(loaded, dict) else None
+        except json.JSONDecodeError:
+            source_layout = None
     
     # 尝试从飞书提取个人信息和教育背景
-    original_personal_info = {}
+    original_personal_info = (
+        dict(source_layout.get("personalInfo") or {}) if source_layout else {}
+    )
     original_education = []
-    original_resume_structure = None
     
     try:
         import requests
@@ -294,9 +231,8 @@ def convert_and_stitch_resume(md_resume: str, source_resume: Any = None) -> str:
                 if raw_text:
                     import json
                     data_dict = json.loads(raw_text)
-                    if isinstance(data_dict, dict):
-                        original_resume_structure = data_dict
-                    original_personal_info = data_dict.get("personalInfo", {})
+                    if not original_personal_info:
+                        original_personal_info = data_dict.get("personalInfo", {})
                     original_education = data_dict.get("education", [])
     except Exception as e:
         logger.error(f"缝合个人信息失败: {e}")
@@ -318,11 +254,6 @@ def convert_and_stitch_resume(md_resume: str, source_resume: Any = None) -> str:
     # 缝合 education (如果改写后的缺失)
     if "education" not in parsed_json or not parsed_json["education"]:
         parsed_json["education"] = original_education
-
-    parsed_json = preserve_resume_module_order(
-        parsed_json,
-        source_layout or original_resume_structure,
-    )
         
     import json
     return json.dumps(parsed_json, ensure_ascii=False)

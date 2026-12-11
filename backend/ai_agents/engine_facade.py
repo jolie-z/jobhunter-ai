@@ -1,5 +1,7 @@
 import os
 import sys
+import logging
+import json
 from dataclasses import dataclass, field
 from typing import Tuple, Dict, Optional, Callable, Any, List
 
@@ -8,6 +10,8 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from .skill_rewrite import run_skill_based_rewrite
+
+logger = logging.getLogger(__name__)
 
 EXPECTED_ARTIFACT_COUNT = 11
 # 简历改写截断/空输出的自动重试次数（首次请求之外）。全链路唯一重试点见
@@ -34,6 +38,7 @@ class RewriteResult:
     result_kind: str = "resume"
     has_resume_output: bool = True
     final_artifact: str = ""
+    structured_resume: Optional[Dict[str, Any]] = None
 
 
 def resolve_rewrite_engine(skill_id: str = "") -> str:
@@ -90,6 +95,7 @@ def process_resume_rewrite_detailed(
     contract: Optional[dict] = None,
     on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     module_ids: tuple[str, ...] = (),
+    personal_info_override: Optional[Dict[str, Any]] = None,
 ) -> RewriteResult:
     """执行改写并返回完整结果（markdown/usage/artifacts/partial/engine）。
 
@@ -130,9 +136,135 @@ def process_resume_rewrite_detailed(
             has_resume_output=bool(contract.get("has_resume_output", True)),
         )
 
+    base_resume = None
+    if rewrite_mode == "skill" and (
+        contract.get("output_kind") or "resume"
+    ) == "resume":
+        from .resume_rewrite_layout import base_module_ids, parse_base_resume
+
+        base_resume = parse_base_resume(original_resume)
+        if base_resume:
+            personal_info = personal_info_override
+            if not isinstance(personal_info, dict) or not personal_info:
+                personal_info = base_resume.get("personalInfo")
+            if not isinstance(personal_info, dict) or not personal_info:
+                try:
+                    from app.automation.db import get_autopilot_config
+                    from app.services.feishu_service import (
+                        extract_record_id,
+                        get_full_active_resume_from_feishu,
+                        get_full_resume_text_by_id,
+                    )
+
+                    rewrite_base_id = str(
+                        (get_autopilot_config() or {}).get("rewrite_base_resume_id") or ""
+                    ).strip()
+                    if rewrite_base_id:
+                        full_text = get_full_resume_text_by_id(
+                            extract_record_id(rewrite_base_id)
+                        )
+                    else:
+                        full_text = get_full_active_resume_from_feishu()
+                    full_base = parse_base_resume(full_text)
+                    if full_base and isinstance(full_base.get("personalInfo"), dict):
+                        personal_info = full_base["personalInfo"]
+                except Exception as exc:
+                    logger.warning("读取底稿个人信息失败，将仅组装可用的简历模块: %s", exc)
+            if isinstance(personal_info, dict) and personal_info:
+                base_resume["personalInfo"] = personal_info
+            module_ids = module_ids or base_module_ids(base_resume)
+
+    if module_ids and base_resume:
+        from .resume_rewrite_layout import build_resume_from_base
+
+        module_feedback = ""
+        correction_attempts = 0
+        transport_attempts = 0
+        last_error = ""
+        structured_resume = None
+        usage = {}
+        while transport_attempts <= _REWRITE_MAX_RETRIES:
+            raw_json, usage = run_skill_based_rewrite(
+                original_resume=original_resume,
+                jd_text=jd_text,
+                diagnosis_dict=diagnosis_dict,
+                job_name=job_name,
+                skill_id=skill_id,
+                include_diagnosis=include_diagnosis,
+                on_event=on_event,
+                module_ids=module_ids,
+                module_protocol_feedback=module_feedback,
+            )
+            if not raw_json or raw_json.lstrip().startswith("❌"):
+                last_error = raw_json or "改写引擎返回空内容"
+                if transport_attempts < _REWRITE_MAX_RETRIES:
+                    transport_attempts += 1
+                    if on_event:
+                        try:
+                            on_event("rewrite_retry", {
+                                "message": f"⚠️ 简历改写输出为空或失败，自动重试 ({transport_attempts}/{_REWRITE_MAX_RETRIES})...",
+                                "attempt": transport_attempts,
+                                "max_retries": _REWRITE_MAX_RETRIES,
+                            })
+                        except Exception:
+                            pass
+                    continue
+                break
+
+            try:
+                payload = json.loads(raw_json)
+                structured_resume = build_resume_from_base(
+                    base_resume,
+                    payload,
+                    module_ids,
+                )
+                last_error = ""
+                break
+            except (json.JSONDecodeError, ValueError) as exc:
+                last_error = f"模块 JSON 校验未通过：{exc}\n上次响应：{raw_json[-12000:]}"
+                if correction_attempts >= 1:
+                    break
+                correction_attempts += 1
+                module_feedback = last_error
+                if on_event:
+                    try:
+                        on_event("rewrite_retry", {
+                            "message": "⚠️ 模块 JSON 未符合底稿约定，正在请求模型定向修正（1/1）...",
+                            "attempt": 1,
+                            "max_retries": 1,
+                        })
+                    except Exception:
+                        pass
+
+        if structured_resume is None:
+            return RewriteResult(
+                markdown=f"❌ 简历定制失败：{last_error or '模块 JSON 输出未通过检查'}",
+                usage=usage or {},
+                engine="official",
+                error_reason=last_error or "模块 JSON 输出未通过检查",
+                expected_artifact_count=int(contract.get("expected_artifact_count") or 0),
+                result_kind="resume",
+                has_resume_output=True,
+                final_artifact=str(contract.get("final_artifact") or ""),
+            )
+
+        from app.core.resume_structurer import json_to_markdown
+
+        preview_markdown = json_to_markdown(structured_resume)
+        return RewriteResult(
+            markdown=preview_markdown,
+            usage=usage or {},
+            engine="official",
+            expected_artifact_count=int(contract.get("expected_artifact_count") or 0),
+            result_kind="resume",
+            has_resume_output=True,
+            final_artifact=str(contract.get("final_artifact") or ""),
+            structured_resume=structured_resume,
+        )
+
     # --- 路由分支 1：基于 Skill 的重构模式 ---
     if rewrite_mode == "skill":
-        if engine == "agent":
+        if engine == "agent" and contract.get("output_kind") != "resume":
             print("🤖 [Engine Facade] 路由至 -> Tool-Use 渐进式智能体执行引擎 (Progressive Skill Agent)")
             try:
                 from .skills.skill_agent_runner import run_progressive_skill_agent

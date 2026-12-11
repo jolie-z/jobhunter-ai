@@ -85,22 +85,13 @@ async def test_job_mode_context_uses_single_active_resume_for_model_and_guard():
 
 
 @pytest.mark.asyncio
-async def test_guard_failure_blocks_archive_and_write():
-    """解析结果清零原有模块 → 422 对账拦截；归档与飞书写回都不得发生。"""
+async def test_missing_structured_result_blocks_archive_and_write():
+    """模块 JSON 未通过组装 → 不归档、不写飞书。"""
     def fake_rewrite(**kwargs):
         return RewriteResult(markdown=RESUME, usage={"total_tokens": 1}, engine="agent")
 
-    def fake_parse(md):
-        return {
-            "summary": "s",
-            "workExperience": [{"title": "A"}],
-            "personalProjects": [],
-            "education": [],
-        }
-
     with patch.object(svc.feishu_client, "get_record", AsyncMock(return_value=_resume_record())), \
          patch.object(svc, "process_resume_rewrite_detailed", fake_rewrite), \
-         patch.object(svc, "parse_markdown_to_json", fake_parse), \
          patch.object(svc, "save_skill_result") as archive_mock, \
          patch.object(svc.feishu_client, "update_record") as update_mock:
         with pytest.raises(svc.SkillRewriteGuardError):
@@ -121,6 +112,26 @@ async def test_partial_success_writes_back_and_archives():
     def fake_rewrite(**kwargs):
         return RewriteResult(
             markdown=RESUME,
+            structured_resume={
+                "personalInfo": SRC["personalInfo"],
+                "moduleOrder": ["workExperience", "personalProjects", "education"],
+                "moduleTitles": {},
+                "workExperience": [
+                    {"title": "A", "description": ["改写经历"]}
+                ],
+                "personalProjects": [
+                    {"name": "P1", "description": ["改写项目"]},
+                    {"name": "P2", "description": ["改写项目二"]},
+                ],
+                "education": [{"institution": "X大", "description": ""}],
+                "additional": {
+                    "skillOverview": "",
+                    "technicalSkills": [],
+                    "languages": [],
+                    "certificationsTraining": [],
+                },
+                "customModules": {},
+            },
             usage={"total_tokens": 10},
             artifacts=artifacts,
             partial=True,
@@ -129,14 +140,6 @@ async def test_partial_success_writes_back_and_archives():
             engine="agent",
             error_reason="已生成 2/11 份产物",
         )
-
-    def fake_parse(md):
-        return {
-            "summary": "s",
-            "workExperience": [{"title": "A"}, {"title": "B"}],
-            "personalProjects": [{"name": "P1"}, {"name": "P2"}],
-            "education": [{"institution": "X大"}],
-        }
 
     captured = {}
 
@@ -152,7 +155,6 @@ async def test_partial_success_writes_back_and_archives():
 
     with patch.object(svc.feishu_client, "get_record", AsyncMock(return_value=_resume_record())), \
          patch.object(svc, "process_resume_rewrite_detailed", fake_rewrite), \
-         patch.object(svc, "parse_markdown_to_json", fake_parse), \
          patch.object(svc, "save_skill_result", fake_archive), \
          patch.object(svc.feishu_client, "update_record", fake_update):
         outcome = await svc.run_skill_rewrite_pipeline(_payload())
@@ -173,19 +175,17 @@ async def test_partial_success_writes_back_and_archives():
 
 @pytest.mark.asyncio
 async def test_engine_error_blocks_archive_and_write():
-    """引擎返回 ❌ → 直接失败，不解析、不归档、不写回。"""
+    """引擎返回 ❌ → 直接失败，不归档、不写回。"""
     def fake_rewrite(**kwargs):
         return RewriteResult(markdown="❌ 输出被截断", error_reason="输出被截断", engine="agent")
 
     with patch.object(svc.feishu_client, "get_record", AsyncMock(return_value=_resume_record())), \
          patch.object(svc, "process_resume_rewrite_detailed", fake_rewrite), \
-         patch.object(svc, "parse_markdown_to_json") as parse_mock, \
          patch.object(svc, "save_skill_result") as archive_mock, \
          patch.object(svc.feishu_client, "update_record") as update_mock:
         with pytest.raises(svc.SkillRewriteEngineError):
             await svc.run_skill_rewrite_pipeline(_payload())
 
-    parse_mock.assert_not_called()
     archive_mock.assert_not_called()
     update_mock.assert_not_called()
 
@@ -227,7 +227,9 @@ def test_atomic_archive_replaces_stale_files():
         assert meta["artifact_count"] == 1
         # meta 的文件路径必须指向最终目录，不能残留 staging 临时路径
         assert ".staging" not in meta["files"][0]["path"]
-        assert meta["files"][0]["path"].endswith("atomic_skill/06_targeted_resume.md")
+        assert meta["files"][0]["path"].replace("\\", "/").endswith(
+            "atomic_skill/06_targeted_resume.md"
+        )
         items = skill_dirs.list_job_skill_artifacts(job_id, "atomic_skill")
         assert items and items[0]["partial"] is True
         assert items[0]["expected_artifact_count"] == 11
@@ -288,6 +290,12 @@ def test_agent_runner_failure_does_not_fall_back_to_official():
     )
 
     with patch.object(engine_facade, "resolve_rewrite_engine", return_value="agent"), \
+         patch("ai_agents.skills.skill_contract.get_skill_contract", return_value={
+             "engine": "agent",
+             "output_kind": "markdown",
+             "has_resume_output": False,
+             "expected_artifact_count": 2,
+         }), \
          patch("ai_agents.skills.skill_loader.get_skill_manager", return_value=fake_manager), \
          patch("ai_agents.skills.skill_agent_runner.run_progressive_skill_agent",
                side_effect=RuntimeError("agent boom")), \
@@ -326,6 +334,12 @@ def test_detailed_maps_agent_result_fields():
     )
 
     with patch.object(engine_facade, "resolve_rewrite_engine", return_value="agent"), \
+         patch("ai_agents.skills.skill_contract.get_skill_contract", return_value={
+             "engine": "agent",
+             "output_kind": "markdown",
+             "has_resume_output": False,
+             "expected_artifact_count": 11,
+         }), \
          patch("ai_agents.skills.skill_loader.get_skill_manager", return_value=fake_manager), \
          patch("ai_agents.skills.skill_agent_runner.run_progressive_skill_agent",
                return_value=agent_result):
@@ -481,12 +495,10 @@ async def test_generic_skill_archives_without_resume_write():
     with patch.object(svc, "get_skill_contract", lambda _sid: GENERIC_CONTRACT), \
          patch.object(svc.feishu_client, "get_record", AsyncMock(return_value=_resume_record())), \
          patch.object(svc, "process_resume_rewrite_detailed", fake_rewrite), \
-         patch.object(svc, "parse_markdown_to_json") as parse_mock, \
          patch.object(svc, "save_skill_result", fake_archive), \
          patch.object(svc.feishu_client, "update_record") as update_mock:
         outcome = await svc.run_skill_rewrite_pipeline(_payload())
 
-    parse_mock.assert_not_called()
     update_mock.assert_not_called()
     assert outcome.result_kind == "markdown"
     assert outcome.has_resume_output is False
