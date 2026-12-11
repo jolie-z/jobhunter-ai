@@ -637,13 +637,6 @@ async def _execute_pipeline(
         mass_resume_id = (config.get("mass_apply_resume_id") or "").strip()
         resume_text = await asyncio.to_thread(get_active_resume_from_feishu)
         preferences_text = await asyncio.to_thread(get_my_preferences)
-        if not resume_text:
-            await pb.emit_log(pipeline_task_id, "❌ 找不到激活简历，评估投递段中止", "error")
-            await _send_task_report([])
-            await pb.emit_stage(pipeline_task_id, "done", "done")
-            await pb.emit_end(pipeline_task_id, {"reason": "no_resume"})
-            complete_autopilot_log(log_task_id, "failed", 0, "找不到激活简历")
-            return
 
         rewrite_base_id = (config.get("rewrite_base_resume_id") or "").strip()
         if rewrite_base_id:
@@ -652,7 +645,14 @@ async def _execute_pipeline(
                 resume_text = base_text
                 await pb.emit_log(pipeline_task_id, "🧾 已启用指定 A/B 底稿：本轮评估与改写均使用该简历")
             else:
-                await pb.emit_log(pipeline_task_id, "⚠️ 指定的 A/B 底稿读取失败，回退使用启用简历", "error")
+                raise RuntimeError("设置中的简历改写底稿读取失败，已停止自动化流程")
+        if not resume_text:
+            await pb.emit_log(pipeline_task_id, "❌ 找不到可用的简历改写底稿或启用简历，评估投递段中止", "error")
+            await _send_task_report([])
+            await pb.emit_stage(pipeline_task_id, "done", "done")
+            await pb.emit_end(pipeline_task_id, {"reason": "no_resume"})
+            complete_autopilot_log(log_task_id, "failed", 0, "找不到可用简历")
+            return
 
         mass_resume_text = ""
         if mass_resume_id:
@@ -758,7 +758,9 @@ async def _execute_pipeline(
         await pb.emit_stage(pipeline_task_id, "evaluating", "running")
         job_results = await _run_jobs_through_graph(
             new_jobs, resume_text, preferences_text, pipeline_task_id,
-            mass_resume_text, stop_at_review=stop_at_review
+            mass_resume_text,
+            stop_at_review=stop_at_review,
+            rewrite_base_resume_id=rewrite_base_id,
         )
         # 本轮所有岗位的图流转结束：给 AI 初评阶段一个明确的收口事件。
         # 深评/改写/打招呼/投递是并发子阶段，活动态由实时岗位登记表按运行数聚合，

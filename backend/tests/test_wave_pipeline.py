@@ -2,7 +2,26 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
+from ai_agents.engine_facade import RewriteResult
 from app.tasks.wave_pipeline import run_wave_evaluation_pipeline
+
+
+def _rewrite_result(markdown="# 个人简历\n重构版内容", usage=None, structured=True):
+    return RewriteResult(
+        markdown=markdown,
+        usage=usage or {"prompt_tokens": 1500, "completion_tokens": 500},
+        structured_resume=(
+            {
+                "personalInfo": {"name": "张三"},
+                "moduleOrder": ["summary"],
+                "moduleTitles": {"summary": "个人总结"},
+                "summary": "重构版内容",
+                "customModules": {},
+            }
+            if structured else None
+        ),
+        error_reason="" if structured else markdown,
+    )
 
 
 @pytest.mark.asyncio
@@ -75,9 +94,8 @@ async def test_wave_evaluation_pipeline_funnel_split():
     with patch("app.tasks.wave_pipeline.research_company_serper", AsyncMock(return_value="公司前景优良")), \
          patch("app.tasks.wave_pipeline.evaluate_single_job", side_effect=mock_eval_single), \
          patch("app.tasks.wave_pipeline.deep_evaluate_resume", return_value=(mock_deep, {"prompt_tokens": 1000, "completion_tokens": 200})), \
-         patch("app.tasks.wave_pipeline.process_resume_rewrite", return_value=("# 个人简历\n重构版内容", {"prompt_tokens": 1500, "completion_tokens": 500})), \
+         patch("app.tasks.wave_pipeline.process_resume_rewrite_detailed", return_value=_rewrite_result()), \
          patch("app.tasks.wave_pipeline.process_greeting_generation", return_value=("您好！看到贵司大模型架构师岗位...", {"prompt_tokens": 300, "completion_tokens": 50})), \
-         patch("app.tasks.wave_pipeline.convert_and_stitch_resume", return_value="{}"), \
          patch("app.tasks.wave_pipeline.update_feishu_record", return_value=True):
 
         success, failed, skipped = await run_wave_evaluation_pipeline(
@@ -358,9 +376,11 @@ async def test_wave_pipeline_wave3_primer_on_large_batch():
          patch("app.tasks.wave_pipeline.deep_evaluate_resume", return_value=(mock_deep, {"prompt_tokens": 1000, "completion_tokens": 200})), \
          patch("app.tasks.wave_pipeline.warmup_deep_eval_cache", return_value={"success": True, "prompt": 2000, "cached": 0}), \
          patch("app.tasks.wave_pipeline.warmup_rewrite_cache", return_value={"success": True, "prompt": 4800, "cached": 0}) as mock_warmup_rew, \
-         patch("app.tasks.wave_pipeline.process_resume_rewrite", return_value=("# 简历", {"prompt_tokens": 8000, "cached_tokens": 4800})) as mock_proc_rew, \
+         patch("app.tasks.wave_pipeline.process_resume_rewrite_detailed", return_value=_rewrite_result(
+             markdown="# 简历",
+             usage={"prompt_tokens": 8000, "cached_tokens": 4800},
+         )) as mock_proc_rew, \
          patch("app.tasks.wave_pipeline.process_greeting_generation", return_value=("打招呼", {})), \
-         patch("app.tasks.wave_pipeline.convert_and_stitch_resume", return_value="{}"), \
          patch("app.tasks.wave_pipeline.update_feishu_record", return_value=True):
 
         success, failed, skipped = await run_wave_evaluation_pipeline(
@@ -372,7 +392,7 @@ async def test_wave_pipeline_wave3_primer_on_large_batch():
     assert failed == 0
     # 验证 >= 3 时触发了 Wave 3 点火
     mock_warmup_rew.assert_called_once_with("母本简历内容")
-    # 验证 process_resume_rewrite 正确接收到了传入的 original_resume_override 内存底本 (第5个参数)
+    # 结构化改写入口仍接收原始底稿，后续结构由该入口直接返回
     assert mock_proc_rew.call_count == 3
     for call in mock_proc_rew.call_args_list:
         args = call.args
@@ -404,9 +424,11 @@ async def test_wave_pipeline_wave3_serial_on_small_batch():
          patch("app.tasks.wave_pipeline.evaluate_single_job", return_value=mock_res), \
          patch("app.tasks.wave_pipeline.deep_evaluate_resume", return_value=(mock_deep, {"prompt_tokens": 1000, "completion_tokens": 200})), \
          patch("app.tasks.wave_pipeline.warmup_rewrite_cache") as mock_warmup_rew, \
-         patch("app.tasks.wave_pipeline.process_resume_rewrite", return_value=("# 简历", {"prompt_tokens": 8000, "cached_tokens": 4800})), \
+         patch("app.tasks.wave_pipeline.process_resume_rewrite_detailed", return_value=_rewrite_result(
+             markdown="# 简历",
+             usage={"prompt_tokens": 8000, "cached_tokens": 4800},
+         )), \
          patch("app.tasks.wave_pipeline.process_greeting_generation", return_value=("打招呼", {})), \
-         patch("app.tasks.wave_pipeline.convert_and_stitch_resume", return_value="{}"), \
          patch("app.tasks.wave_pipeline.update_feishu_record", return_value=True):
 
         success, failed, skipped = await run_wave_evaluation_pipeline(
@@ -451,14 +473,17 @@ async def test_wave3_truncated_resume_error_string_fails_without_write():
     mock_deep = {"dream_picture": "画像", "ats_ability_analysis": "词典"}
     truncated = "❌ 简历定制失败：定稿标签 <FINAL_RESUME> 未闭合（输出疑似被截断），已拒绝使用残缺内容，请重试。"
 
-    mock_rew = MagicMock(return_value=(truncated, {}))
+    mock_rew = MagicMock(return_value=_rewrite_result(
+        markdown=truncated,
+        usage={},
+        structured=False,
+    ))
 
     with patch("app.tasks.wave_pipeline.research_company_serper", AsyncMock(return_value="")), \
          patch("app.tasks.wave_pipeline.evaluate_single_job", return_value=mock_res), \
          patch("app.tasks.wave_pipeline.deep_evaluate_resume", return_value=(mock_deep, {})), \
-         patch("app.tasks.wave_pipeline.process_resume_rewrite", mock_rew), \
+         patch("app.tasks.wave_pipeline.process_resume_rewrite_detailed", mock_rew), \
          patch("app.tasks.wave_pipeline.process_greeting_generation", return_value=("打招呼", {})), \
-         patch("app.tasks.wave_pipeline.convert_and_stitch_resume", return_value="{}") as mock_stitch, \
          patch("app.tasks.wave_pipeline.update_feishu_record", return_value=True) as mock_write:
 
         success, failed, skipped = await run_wave_evaluation_pipeline(
@@ -466,12 +491,11 @@ async def test_wave3_truncated_resume_error_string_fails_without_write():
             queue=queue, prefetched=prefetched,
         )
 
-    # wave 层闸门不再重试（重试已下沉 facade）：❌ 一次即失败
+    # 已验证过的结构结果为空，wave 层直接记录失败并停止写回
     assert mock_rew.call_count == 1
     assert success == 0
     assert failed == 1
-    # 错误串绝不写回：convert_and_stitch_resume 与「简历人工复核」回写均不发生
-    mock_stitch.assert_not_called()
+    # 模块 JSON 为空时「简历人工复核」写回不发生
     for call in mock_write.call_args_list:
         fields = call.args[1] if call.args else call.kwargs.get("fields_to_update", {})
         assert "AI改写JSON" not in fields

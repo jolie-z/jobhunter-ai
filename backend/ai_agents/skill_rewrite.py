@@ -105,6 +105,35 @@ def format_diagnosis_context(diagnosis_dict: dict) -> str:
     return "\n\n".join(sections)
 
 
+def _format_resume_title_context(original_resume: str) -> str:
+    """从 JSON 底稿提取原始模块标题，覆盖官方模板中的示例标题。"""
+    try:
+        source = json.loads(original_resume) if isinstance(original_resume, str) else None
+    except (TypeError, json.JSONDecodeError):
+        return ""
+    if not isinstance(source, dict):
+        return ""
+
+    raw_titles = source.get("moduleTitles")
+    titles = raw_titles if isinstance(raw_titles, dict) else {}
+
+    title_lines = [
+        f"- {key}：{title.strip()}"
+        for key, title in titles.items()
+        if isinstance(key, str) and key and isinstance(title, str) and title.strip()
+    ]
+    if not title_lines:
+        return ""
+
+    lines = [
+        "## 所选底稿的模块标题（优先于下方所有模板示例）",
+        "最终 Markdown 必须逐字保留以下模块标题；不得把标题改成常见叫法或模板默认名称。",
+    ]
+    lines.extend(title_lines)
+    lines.append("上方标题映射是最终输出的唯一标题来源；下方示例中的标题仅说明内容格式，不可覆盖或改写原始标题。")
+    return "\n".join(lines)
+
+
 def assemble_adaptive_prompt(
     system_prompt: str,
     original_resume: str,
@@ -120,6 +149,9 @@ def assemble_adaptive_prompt(
     4. 根据 include_diagnosis 决定是否附带诊断报告
     """
     diagnosis_formatted = format_diagnosis_context(diagnosis_dict) if (include_diagnosis and diagnosis_dict) else ""
+    title_context = _format_resume_title_context(original_resume)
+    if title_context:
+        system_prompt = f"{system_prompt.rstrip()}\n\n{title_context}"
 
     has_resume_var = any(ph in system_prompt for ph in ["{{resume}}", "$RESUME", "{{RESUME}}", "{{ resume }}"])
     has_jd_var = any(ph in system_prompt for ph in ["{{jd}}", "$JD", "{{JD}}", "{{ jd }}"])
@@ -165,7 +197,9 @@ def run_skill_based_rewrite(
     job_name: str = "",
     skill_id: str = "",
     include_diagnosis: bool = True,
-    on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None
+    on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    module_ids: tuple[str, ...] = (),
+    module_protocol_feedback: str = "",
 ) -> Tuple[str, Dict]:
     """官方单文件剧本（非多文件技能包）的标准 Prompt 重构引擎。
 
@@ -205,6 +239,20 @@ def run_skill_based_rewrite(
         except FileNotFoundError:
             return f"❌ 找不到简历重构策略文件: {skill_file_path}", {}
 
+    if module_ids:
+        from .resume_rewrite_layout import (
+            module_output_instructions,
+            parse_base_resume,
+        )
+
+        base_resume = parse_base_resume(original_resume)
+        if not base_resume:
+            return "❌ 简历定制失败：底稿不是可用的结构化简历，无法按模块 ID 输出。", {}
+        system_prompt = (
+            f"{system_prompt.rstrip()}\n\n"
+            f"{module_output_instructions(base_resume, module_ids)}"
+        )
+
     final_system_prompt, user_prompt = assemble_adaptive_prompt(
         system_prompt=system_prompt,
         original_resume=original_resume,
@@ -212,6 +260,12 @@ def run_skill_based_rewrite(
         diagnosis_dict=diagnosis_dict,
         include_diagnosis=include_diagnosis
     )
+    if module_protocol_feedback:
+        user_prompt = (
+            f"{user_prompt}\n\n【上一次模块 JSON 响应未通过轻量检查】\n"
+            f"{module_protocol_feedback[:12000]}\n"
+            "请结合整份底稿重新检查并修正 JSON，只返回符合协议的完整结果。"
+        )
 
     logger.info(f"🧩 [白盒化追踪] System Prompt 组装完成 (长度: {len(final_system_prompt)} 字符), User Prompt (长度: {len(user_prompt)} 字符)")
     print(f"\n🧩 [白盒化追踪] 装配完成: System Prompt ({len(final_system_prompt)} chars) + User Context ({len(user_prompt)} chars)")
@@ -246,6 +300,10 @@ def run_skill_based_rewrite(
                 # 拦腰截断，残缺内容一路写回飞书清空了项目经历/教育背景。提额至 32768
                 #（网关已验证接受），并叠加关思考双保险。
                 max_tokens=_REWRITE_MAX_TOKENS,
+                **(
+                    {"response_format": {"type": "json_object"}}
+                    if module_ids else {}
+                ),
                 **extra,
             )
 

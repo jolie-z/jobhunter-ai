@@ -46,7 +46,10 @@ def _post_process_array(arr: list) -> list:
         
     return new_arr
 
-def parse_markdown_to_json(markdown_content: str) -> Dict[str, Any]:
+
+def parse_markdown_to_json(
+    markdown_content: str,
+) -> Dict[str, Any]:
     """
     轻量级后置解析器，将 Skill 生成的高质量 Markdown 原封不动地结构化为 ResumeDataV2 JSON。
     """
@@ -109,6 +112,7 @@ def parse_markdown_to_json(markdown_content: str) -> Dict[str, Any]:
 }
 
 说明：
+- `moduleOrder` 必须严格按输入 Markdown 中各大模块标题（`#` / `##`）出现的先后顺序填写。下面 JSON 中的顺序只是字段示例，不能作为输出顺序。
 - **【自动排版规则 - 极其重要】**：在提取过程中，请务必应用以下排版规则，将 Markdown 完美镶嵌在 JSON 中！
   1. 对每条亮点/工作经历中的**核心关键词（如具体技能、数据、核心成果等）使用加粗**（`**关键词**`），提高扫描效率。
   2. 所有的子弹点（即数组中的每一项描述）结尾**绝对不要使用句号（。）**，请直接去掉结尾句号，保持干净利落。
@@ -120,9 +124,8 @@ def parse_markdown_to_json(markdown_content: str) -> Dict[str, Any]:
 - 对于 `summary` 字符串，请直接在段落之间保留 `\n\n` 换行符。**极度注意：只提取总结正文内容，绝对不能把模块的大标题（如 `## 💡 个人总结`）给提取进去！**
 - `personalInfo` 直接返回空对象 `{}` 即可，后续代码会自动合并。
 
-以下是需要解析的 Markdown 内容：
 """
-    prompt += f"\n{markdown_content}\n"
+    prompt += f"\n以下是需要解析的 Markdown 内容：\n{markdown_content}\n"
     
     try:
         # 结构化提取任务关闭推理思考（2026-10-23 工单：思考计入输出预算且对纯提取无增益）
@@ -185,15 +188,25 @@ def parse_markdown_to_json(markdown_content: str) -> Dict[str, Any]:
         logger.exception(f"解析 Markdown 为 JSON 失败: {e}")
         return {"error": str(e), "original_markdown": markdown_content}
 
-def convert_and_stitch_resume(md_resume: str) -> str:
+
+def convert_and_stitch_resume(md_resume: str, source_resume: Any = None) -> str:
     """
-    将 process_resume_rewrite 吐出的纯 Markdown 转换成完整的 JSON 结构，
-    并自动从飞书中拉取原版简历的 personalInfo 和 education 拼接进去。
+    将普通 Markdown 转换成结构化简历，并为通用功能补齐个人信息和教育经历。
+    岗位简历改写不再调用此二次解析入口。
     """
     parsed_json = parse_markdown_to_json(md_resume)
+    source_layout = source_resume if isinstance(source_resume, dict) else None
+    if source_layout is None and isinstance(source_resume, str):
+        try:
+            loaded = json.loads(source_resume.lstrip("\ufeff"))
+            source_layout = loaded if isinstance(loaded, dict) else None
+        except json.JSONDecodeError:
+            source_layout = None
     
     # 尝试从飞书提取个人信息和教育背景
-    original_personal_info = {}
+    original_personal_info = (
+        dict(source_layout.get("personalInfo") or {}) if source_layout else {}
+    )
     original_education = []
     
     try:
@@ -218,7 +231,8 @@ def convert_and_stitch_resume(md_resume: str) -> str:
                 if raw_text:
                     import json
                     data_dict = json.loads(raw_text)
-                    original_personal_info = data_dict.get("personalInfo", {})
+                    if not original_personal_info:
+                        original_personal_info = data_dict.get("personalInfo", {})
                     original_education = data_dict.get("education", [])
     except Exception as e:
         logger.error(f"缝合个人信息失败: {e}")

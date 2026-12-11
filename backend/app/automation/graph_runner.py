@@ -75,6 +75,7 @@ async def _run_jobs_through_graph(
     pipeline_task_id: str,
     mass_resume_text: str = "",
     stop_at_review: bool = False,
+    rewrite_base_resume_id: str = "",
 ) -> list[dict[str, Any]]:
     """为每个岗位开一条 LangGraph 流水线，并把节点流转广播到主队列。返回各岗位最终结果列表。"""
     from app.automation import scheduler
@@ -106,6 +107,7 @@ async def _run_jobs_through_graph(
             "company_scale": job.get("company_scale") or job.get("company_size") or job.get("scale") or "",
             "job_url": job.get("job_url", ""),
             "resume_text": resume_text,
+            "rewrite_base_resume_id": rewrite_base_resume_id,
             "mass_resume_text": mass_resume_text or resume_text,
             "preferences_text": preferences_text,
             "company_intel": "",
@@ -601,8 +603,9 @@ async def run_single_job_pipeline_async(
     rewrite_base_id = (config.get("rewrite_base_resume_id") or "").strip()
     if rewrite_base_id:
         base_text = await asyncio.to_thread(get_resume_text_by_id, rewrite_base_id)
-        if base_text:
-            resume_text = base_text
+        if not base_text:
+            raise RuntimeError("设置中的简历改写底稿读取失败，无法继续岗位流程")
+        resume_text = base_text
 
     mass_resume_id = (config.get("mass_apply_resume_id") or "").strip()
     mass_resume_text = ""
@@ -631,6 +634,7 @@ async def run_single_job_pipeline_async(
         "education": education,
         "job_url": job_url,
         "resume_text": resume_text or "",
+        "rewrite_base_resume_id": rewrite_base_id,
         "mass_resume_text": mass_resume_text or resume_text or "",
         "preferences_text": preferences_text or "",
         "company_intel": "",

@@ -1,6 +1,7 @@
 import pytest
 import asyncio
 from unittest.mock import AsyncMock, patch, MagicMock
+from ai_agents.engine_facade import RewriteResult
 from app.automation.workflow import rewrite_node, quick_greeting_node, delivery_node
 
 @pytest.mark.asyncio
@@ -8,6 +9,7 @@ async def test_rewrite_node_official_skill_auto_renders_custom_pdf():
     """测试官方技能下，A/B 级改写会自动渲染专属定制 PDF 并挂载到飞书附件"""
     state = {
         "record_id": "rec_test_ab_001",
+        "rewrite_base_resume_id": "rec_selected_base_001",
         "company_name": "星云科技有限公司",
         "job_name": "AI产品经理",
         "jd_text": "负责 AI 智能体产品设计",
@@ -28,10 +30,15 @@ async def test_rewrite_node_official_skill_auto_renders_custom_pdf():
     mock_tool = MagicMock()
     mock_tool.ainvoke = AsyncMock(return_value={"status": "ok"})
 
-    with patch("app.automation.workflow.process_resume_rewrite", return_value=("# 个人总结\n资深 AI 产品经理", {})), \
+    with patch(
+             "ai_agents.engine_facade.process_resume_rewrite_detailed",
+             return_value=RewriteResult(
+                 markdown="# 个人总结\n资深 AI 产品经理",
+                 structured_resume=mock_parsed_json,
+             ),
+         ), \
          patch("app.automation.workflow.process_greeting_generation", return_value=("您好，我对该岗位非常感兴趣！", {})), \
          patch("app.automation.workflow.get_autopilot_config", return_value={"rewrite_skill_id": "official"}), \
-         patch("ai_agents.markdown_to_json.parse_markdown_to_json", return_value=mock_parsed_json), \
          patch("app.automation.materials._render_custom_resume_materials", new_callable=AsyncMock) as mock_render, \
          patch("app.automation.workflow.update_feishu_status", mock_tool):
         
@@ -54,6 +61,7 @@ async def test_rewrite_node_official_skill_auto_renders_custom_pdf():
         assert len(updates["PDF备份"]) == 1
         assert updates["PDF备份"][0]["file_token"] == "token_custom_pdf_123"
         assert updates["PDF备份"][0]["name"] == "星云科技有限公司_AI产品经理.pdf"
+        assert mock_render.call_args.kwargs["record_id"] == "rec_selected_base_001"
 
 
 @pytest.mark.asyncio
@@ -73,10 +81,17 @@ async def test_rewrite_node_custom_skill_clears_materials_for_safety():
     mock_tool = MagicMock()
     mock_tool.ainvoke = AsyncMock(return_value={"status": "ok"})
 
-    with patch("app.automation.workflow.process_resume_rewrite", return_value=("自定义多产物输出...", {})), \
+    with patch(
+             "ai_agents.engine_facade.process_resume_rewrite_detailed",
+             return_value=RewriteResult(
+                 markdown="自定义多产物输出...",
+                 engine="agent",
+                 result_kind="markdown",
+                 has_resume_output=False,
+             ),
+         ), \
          patch("app.automation.workflow.process_greeting_generation", return_value=("您好", {})), \
          patch("app.automation.workflow.get_autopilot_config", return_value={"rewrite_skill_id": "my_custom_package_skill"}), \
-         patch("ai_agents.markdown_to_json.parse_markdown_to_json", return_value={}), \
          patch("app.automation.workflow.update_feishu_status", mock_tool):
 
         res = await rewrite_node(state)

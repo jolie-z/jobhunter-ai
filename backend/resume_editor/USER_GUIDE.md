@@ -32,7 +32,8 @@
 
 ```bash
 cd <repo-root>/backend
-uvicorn app.main:app --reload --port 8000
+# Windows 下不要加 --reload；Playwright PDF 渲染需要可启动子进程的事件循环
+uvicorn app.main:app --port 8000
 ```
 
 ### 步骤2：启动前端服务（新开终端）

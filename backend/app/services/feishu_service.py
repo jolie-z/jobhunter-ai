@@ -343,6 +343,33 @@ def get_resume_text_by_id(record_id: str) -> str:
         return ""
 
 
+def get_full_resume_text_by_id(record_id: str) -> str:
+    """按记录 ID 读取完整结构化简历，仅供后端组装时继承个人信息。"""
+    if not record_id:
+        return ""
+    try:
+        token = get_tenant_access_token()
+        if not token:
+            return ""
+        url = (
+            f"https://open.feishu.cn/open-apis/bitable/v1/apps/{settings.FEISHU_APP_TOKEN}"
+            f"/tables/{settings.FEISHU_TABLE_ID_RESUMES}/records/{record_id}"
+        )
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        response = safe_feishu_request("GET", url, headers=headers, timeout=15)
+        data = response.json()
+        if data.get("code") != 0:
+            logger.warning(
+                "读取指定简历完整结构失败 %s: %s", record_id, data.get("msg")
+            )
+            return ""
+        fields = data.get("data", {}).get("record", {}).get("fields", {})
+        return feishu_field_to_plain_str(fields.get("结构化数据", "")).strip()
+    except Exception as e:
+        logger.warning("读取指定简历完整结构异常 %s: %s", record_id, e)
+        return ""
+
+
 def get_job_record_from_feishu(record_id: str, table_id: str) -> dict[str, Any] | None:
     """获取具体岗位记录"""
     token = get_tenant_access_token()

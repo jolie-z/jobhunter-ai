@@ -29,8 +29,8 @@ python3 resume_editor/platforms/zhilian_editor.py
 # 进入后端目录
 cd <repo-root>/backend
 
-# 启动FastAPI服务
-uvicorn app.main:app --reload --port 8000
+# 启动 FastAPI 服务（Windows 下不要加 --reload，Playwright PDF 渲染需要子进程支持）
+uvicorn app.main:app --port 8000
 ```
 
 ### 步骤3：启动前端服务

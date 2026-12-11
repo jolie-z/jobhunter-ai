@@ -339,7 +339,9 @@ cp .env.example .env
 playwright install chromium
 
 # 启动后端 API 服务（默认运行在 http://localhost:8000）
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+# Windows 下不要加 --reload：热重载会选择不支持子进程的事件循环，
+# Playwright PDF 渲染需要通过子进程启动浏览器驱动。
+uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 #### 3. 启动前端控制台 (Next.js)

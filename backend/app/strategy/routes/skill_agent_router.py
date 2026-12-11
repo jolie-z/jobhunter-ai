@@ -26,9 +26,7 @@ from app.strategy.skill_rewrite_service import (
     SkillRewritePersistenceError,
     SkillRewriteValidationError,
     _diagnosis_stage_message,
-    _guard_parsed_resume,
     _load_job_diagnosis,
-    _parse_result_has_error,
     _resolve_feishu_record_id_sync,
     run_skill_rewrite_pipeline,
 )
@@ -63,9 +61,7 @@ __all__ = [
     "SkillRewriteAndSaveRequest",
     "feishu_client",
     "_diagnosis_stage_message",
-    "_guard_parsed_resume",
     "_load_job_diagnosis",
-    "_parse_result_has_error",
     "_resolve_feishu_record_id_sync",
 ]
 

@@ -11,7 +11,7 @@ from langgraph.graph import END, StateGraph
 # 从现有模块复用核心评估逻辑
 from ai_agents.ai_evaluator import evaluate_single_job
 from ai_agents.ai_scorer import deep_evaluate_resume
-from ai_agents.engine_facade import process_greeting_generation, process_resume_rewrite
+from ai_agents.engine_facade import process_greeting_generation
 from app.automation import platform_mutex
 from app.automation.db import get_autopilot_config
 
@@ -34,6 +34,7 @@ from app.session.registry import platform_display_to_key
 
 logger = logging.getLogger(__name__)
 
+
 # ==========================================
 # 1. 定义状态 Schema (State)
 # ==========================================
@@ -55,6 +56,7 @@ class JobApplicationState(TypedDict):
 
     # 简历与偏好 (静态上下文)
     resume_text: str
+    rewrite_base_resume_id: NotRequired[str]
     mass_resume_text: str # 海投简历（C-F 级打招呼语素材；未配置时由编排器回退为 resume_text）
     preferences_text: str
     company_intel: str
@@ -454,14 +456,18 @@ async def rewrite_node(state: JobApplicationState) -> dict[str, Any]:
 
     # 1. 生成定制简历 (复用原有的 process_resume_rewrite，同步阻塞→线程池)
     print("   [Workflow] 开始改写简历...")
-    md_resume, rewrite_usage = await asyncio.to_thread(
-        process_resume_rewrite,
+    from ai_agents.engine_facade import process_resume_rewrite_detailed
+
+    rewrite_result = await asyncio.to_thread(
+        process_resume_rewrite_detailed,
         jd_text=jd_text,
         diagnosis_dict=deep_diagnosis,
         job_name=job_name,
         rewrite_mode="skill",
         original_resume_override=resume_text,
     )
+    md_resume = rewrite_result.markdown
+    rewrite_usage = rewrite_result.usage
 
     # 2. 生成打招呼语（同步阻塞→线程池）
     await _emit_node_running(state, "greeting_node", "greeting")
@@ -483,35 +489,43 @@ async def rewrite_node(state: JobApplicationState) -> dict[str, Any]:
     official_skill_ids = {"official", "default", "resume_rewrite"}
     is_custom_skill = bool(skill_id and skill_id not in official_skill_ids)
 
-    # 🌟 方案 A：「AI改写JSON」字段统一存结构化 V2 JSON（前端面板/PDF渲染/聊天交付三端直读），
-    # markdown 仅作中间产物；解析失败时降级存 markdown 原文（下游均有 markdown 兼容解析）
-    rewrite_v2 = None
-    if md_resume and not md_resume.lstrip().startswith("❌"):
+    rewrite_v2 = rewrite_result.structured_resume
+    if rewrite_result.result_kind == "resume" and rewrite_v2 is None:
+        error_message = (
+            rewrite_result.error_reason
+            or "简历改写未返回符合底稿结构的模块 JSON，岗位记录未更新"
+        )
+        logger.error("❌ [rewrite_node] %s", error_message)
+        from app.core.feishu_utils import FOLLOW_STATUS_EVAL_FAILED
+
         try:
-            from ai_agents.markdown_to_json import parse_markdown_to_json
-            rewrite_v2 = await asyncio.to_thread(parse_markdown_to_json, md_resume)
-            # 🌟 核心缝合：如果解析出的 V2 简历缺少 personalInfo，从飞书基准启用简历库拉取并缝合
-            if rewrite_v2 and (not rewrite_v2.get("personalInfo") or not rewrite_v2.get("personalInfo", {}).get("name")):
-                try:
-                    from app.core.config import settings
-                    from app.core.feishu_client import feishu_client
-                    from app.services.feishu_service import get_active_resume_record_id
-                    active_rid = await asyncio.to_thread(get_active_resume_record_id)
-                    if active_rid:
-                        active_rec = await feishu_client.get_record(settings.FEISHU_TABLE_ID_RESUMES, active_rid)
-                        if active_rec:
-                            raw_struct = active_rec.get("fields", {}).get("结构化数据", "")
-                            if isinstance(raw_struct, list):
-                                raw_struct = "".join([x.get("text", "") for x in raw_struct])
-                            if raw_struct:
-                                active_dict = json.loads(raw_struct)
-                                rewrite_v2["personalInfo"] = active_dict.get("personalInfo", {})
-                                if not rewrite_v2.get("education"):
-                                    rewrite_v2["education"] = active_dict.get("education", [])
-                except Exception as stitch_err:
-                    logger.warning(f"[rewrite_node] 缝合基准个人信息异常: {stitch_err}")
-        except Exception as parse_err:
-            logger.warning(f"[rewrite_node] markdown→V2 解析失败，字段降级存 markdown 原文: {parse_err}")
+            await update_feishu_status.ainvoke({
+                "record_id": state["record_id"],
+                "updates": {"跟进状态": FOLLOW_STATUS_EVAL_FAILED},
+            })
+        except Exception as status_err:
+            logger.warning("[rewrite_node] 回写改写失败状态异常: %s", status_err)
+        try:
+            from app.automation import run_snapshot
+            from app.automation.run_snapshot import STEP_RESUME_GREETING
+
+            run_snapshot.record_delivery_failure(
+                str(state.get("record_id") or state.get("job_id") or ""),
+                error=error_message[:200],
+                step=STEP_RESUME_GREETING,
+                company=state.get("company_name", ""),
+                job_name=state.get("job_name", ""),
+                platform=state.get("platform", ""),
+                job_url=state.get("job_url", ""),
+                grade=str(state.get("grade") or ""),
+            )
+        except Exception as failure_err:
+            logger.warning("[rewrite_node] 登记改写失败台账异常: %s", failure_err)
+        return {
+            "error": error_message,
+            "status": FOLLOW_STATUS_EVAL_FAILED,
+            "parse_failed": True,
+        }
 
     updates: dict[str, Any] = {
         "AI改写JSON": json.dumps(rewrite_v2, ensure_ascii=False) if rewrite_v2 is not None else md_resume,
@@ -535,39 +549,7 @@ async def rewrite_node(state: JobApplicationState) -> dict[str, Any]:
     if not is_custom_skill and rewrite_v2 is not None:
         try:
             from app.automation.materials import _render_custom_resume_materials
-            from app.core.config import settings
-            from app.core.feishu_client import feishu_client
-            from app.services.feishu_service import get_active_resume_record_id
-
             parsed_json = rewrite_v2  # 复用上方已解析的 V2 结构，避免二次 LLM 解析
-
-            # 补齐底料里的个人隐私数据 (姓名、电话、邮箱、城市)
-            active_rid = await asyncio.to_thread(get_active_resume_record_id)
-            if active_rid:
-                rec = await feishu_client.get_record(settings.FEISHU_TABLE_ID_RESUMES, active_rid)
-                if rec:
-                    raw_s = rec.get("fields", {}).get("结构化数据", "")
-                    if isinstance(raw_s, list):
-                        raw_s = "".join([x.get("text", "") for x in raw_s])
-                    if raw_s:
-                        try:
-                            orig_json = json.loads(raw_s)
-                            if orig_json.get("personalInfo"):
-                                if "personalInfo" not in parsed_json:
-                                    parsed_json["personalInfo"] = {}
-                                # 照片不随缝合继承：基准 personalInfo.avatar_url 是
-                                # 首次上传后烘焙的历史快照，先剔除再合并；parsed_json
-                                # 自身的烘焙值必须保留——它是照片读取失败（None）时
-                                # 唯一兜底，剔除时机由 _render_custom_resume_materials
-                                # 的 apply_resume_photo 在读取成功后统一处置
-                                from app.strategy.avatar_injection import (
-                                    strip_baked_avatar,
-                                )
-
-                                strip_baked_avatar(orig_json)
-                                parsed_json["personalInfo"].update(orig_json["personalInfo"])
-                        except Exception:
-                            pass
 
             company = (state.get("company_name") or "").strip()
             job_title = (state.get("job_name") or "").strip()
@@ -579,7 +561,14 @@ async def rewrite_node(state: JobApplicationState) -> dict[str, Any]:
             from app.automation.materials import get_configured_material_skin
             material_skin = get_configured_material_skin()
 
-            mats = await _render_custom_resume_materials(parsed_json, cleaned_name, skin=material_skin)
+            mats = await _render_custom_resume_materials(
+                parsed_json,
+                cleaned_name,
+                skin=material_skin,
+                record_id=extract_record_id(
+                    state.get("rewrite_base_resume_id") or ""
+                ),
+            )
             if mats:
                 updates["PDF备份"] = [{"file_token": mats["pdf_token"], "name": f"{mats['name']}.pdf"}]
                 updates["图片保存"] = [{"file_token": mats["img_token"], "name": f"{mats['name']}-长图.jpg"}]
